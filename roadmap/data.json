@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "project": "ex_unit_json",
-  "default_branch": "development",
+  "default_branch": "main",
   "vision": "AI-friendly JSON test output for ExUnit — a drop-in 'mix test.json' that lets AI editors parse and reason about test results without grep/tail/sed.",
   "focus": {
     "phase": 2
@@ -47,7 +47,7 @@
     "infrastructure": {
       "phase": 2,
       "order": 4,
-      "description": "Coverage & umbrella support"
+      "description": "Coverage, umbrella support, schema contract & CI"
     },
     "output_fields": {
       "phase": 2,
@@ -55,7 +55,15 @@
       "description": "Output filtering, iteration & fields"
     }
   },
-  "milestones": {},
+  "milestones": {
+    "v1_0": {
+      "name": "1.0 — stable JSON contract",
+      "description": "Tests whether the output schema is stable and self-describing enough that AI agents and CI can depend on it directly — a machine-readable artifact plus a conformance test, rather than prose a consumer has to re-read and a set of undocumented keys they have to discover from real output.",
+      "order": 1,
+      "status": "active",
+      "target_version": "1.0.0"
+    }
+  },
   "task": [
     {
       "id": 1,
@@ -410,24 +418,30 @@
       "phase": 2,
       "bundle": "output_fields",
       "status": "pending",
-      "title": "Consistent failure_message field (Schema v2)",
+      "title": "Per-test failure_message convenience field",
       "scores": {
         "d": 2,
-        "b": 7,
-        "u": 7
+        "b": 5,
+        "u": 4
       },
-      "eff": 3.5,
+      "eff": 2.25,
       "dep_layer": 0,
       "unlocks": 0,
       "markers": [],
       "depends_on": [],
       "acceptance_criteria": [
-        "failure_message populated from failures[0].message when present",
-        "Schema version bumped to 2 with a CHANGELOG note",
-        "README + AGENTS.md schema docs updated"
+        "A failed test object carries failure_message equal to its failures[0].message",
+        "A passing, skipped or excluded test object carries no failure_message key",
+        "Root `version` stays 1 — no schema bump",
+        "The Output Schema section and CHANGELOG both record the added field"
       ],
-      "body": "Populate the top-level failure_message from failures[0].message when present (currently often null, forcing a drill into the failures array). SCHEMA CHANGE — requires a Schema v2 bump since v1 is already published. Update lib/ex_unit_json/json_encoder.ex, README, AGENTS.md, and the global ex-unit-json include.",
-      "scored_at": "2026-05-31",
+      "out_of_scope": [
+        "Bumping the schema version",
+        "Changing the shape of the failures array",
+        "Compact output, which already carries the first error line as `e`"
+      ],
+      "body": "Add a `failure_message` key to each failed test object, populated from `failures[0].message`, so a consumer reading `.tests[] | {file, line, failure_message}` gets the error without descending into the `failures` array. Compact output already collapses this into `e`; the full document does not.\n\nPremise correction (verified 2026-08-22 against 0.6.1): `failure_message` does NOT exist anywhere in `lib/`, `test/`, or `README.md` — `grep -r failure_message` returns zero hits outside the roadmap itself. The earlier version of this task claimed the field was \"currently often null\", which was false; nothing emits it today, so this is a pure ADDITION, not a fix.\n\nBecause it is additive, schema v1 stays v1. Same precedent as Task 30, which added top-level `flaky[]` and `retry{}` and recorded them as \"schema v1, additive\". Do NOT bump to v2 — a version bump would break consumers pinning `version == 1` for no gain. Record it in CHANGELOG under Added.\n\nValue is modest: it saves one jq hop. The scores here reflect that, replacing the inflated D:2/B:7/U:7 the phantom-premise version carried.\n",
+      "scored_at": "2026-08-22",
       "cross_repo": []
     },
     {
@@ -712,7 +726,7 @@
       "id": 29,
       "phase": 2,
       "bundle": "future",
-      "status": "pending",
+      "status": "superseded",
       "title": "Optional Jason fallback",
       "scores": {
         "d": 4,
@@ -788,6 +802,112 @@
       "scored_at": "2026-06-20",
       "implemented": "Added ExUnitJSON.Trace (setup callback), Trace.Recorder (OTP-27 dynamic-session tracer with ring buffer + event budget + mailbox snapshot), Trace.Store (ETS handoff); Formatter init/test_finished/suite_finished wiring; JSONEncoder.encode_test/2 trace block. Tests in trace_test.exs + subprocess integration. Docs: README, CHANGELOG 0.6.0, CLAUDE.md.",
       "delivered_by": "claude-opus-4-8",
+      "cross_repo": []
+    },
+    {
+      "id": 32,
+      "phase": 2,
+      "bundle": "infrastructure",
+      "status": "pending",
+      "title": "Honor Mix regexes in test_coverage ignore_modules",
+      "scores": {
+        "d": 3,
+        "b": 7,
+        "u": 6
+      },
+      "eff": 2.17,
+      "dep_layer": 0,
+      "unlocks": 0,
+      "markers": [],
+      "depends_on": [],
+      "assignee": "cursor",
+      "model": "composer-1.5",
+      "acceptance_criteria": [
+        "A `%Regex{}` in test_coverage ignore_modules excludes matching modules from mix test.json --cover totals",
+        "Atom entries in the same list still exclude those exact modules",
+        "A module that matches neither still contributes to total_percentage",
+        "README / moduledoc show both an atom and a regex ignore_modules example"
+      ],
+      "out_of_scope": [
+        "Changing --cover-threshold semantics",
+        "A new CLI flag for exclusions"
+      ],
+      "files_to_modify": [
+        "lib/ex_unit_json/coverage.ex",
+        "lib/mix/tasks/test_json.ex",
+        "test/ex_unit_json/coverage_test.exs"
+      ],
+      "body": "`mix test.json --cover` reads `Mix.Project.config()[:test_coverage][:ignore_modules]` but then excludes with `mod in ignore_modules` (ExUnitJSON.Coverage.collect/1). Mix's own `mix test --cover` matches both atoms and regexes via `Mix.Tasks.Cover.ignored_any?/2` (`%Regex{}` against `inspect(mod)`, otherwise `mod == other`).\n\nConsumers that follow the Mix contract — zen_websocket's mix.exs uses `~r/^ZenWebsocket.Examples./` and `~r/^Mix.Tasks./` — get a silent no-op on the JSON coverage gate. Regex structs never equal a module atom, so those modules stay in the total and drag the percentage down. Confirmed 2026-08-21 against ex_unit_json 0.6.0 (hex) and Mix 1.20.2: Coverage.collect/1 line is `Enum.reject(&(&1 in ignore_modules))`; Mix.Tasks.Cover.ignored_any?/2 is the regex-aware matcher.\n\nMatch Mix: treat `%Regex{}` entries as `Regex.match?(re, inspect(mod))` and keep atom equality for the rest. Docs currently show only `[MyApp.GeneratedModule]` — add a regex example. zen_websocket R056 worked around this by listing matching atoms next to the regexes; once this ships, that atom list can go away.\n",
+      "created_at": "2026-08-21",
+      "scored_at": "2026-08-21",
+      "cross_repo": []
+    },
+    {
+      "id": 33,
+      "phase": 2,
+      "bundle": "infrastructure",
+      "milestone": "v1_0",
+      "status": "pending",
+      "title": "Machine-readable output schema + conformance test",
+      "scores": {
+        "d": 4,
+        "b": 9,
+        "u": 8
+      },
+      "eff": 2.13,
+      "dep_layer": 0,
+      "unlocks": 0,
+      "markers": [],
+      "depends_on": [],
+      "acceptance_criteria": [
+        "A machine-readable schema artifact describing the v1 output lives in the repo and ships in the Hex package",
+        "A test validates real `mix test.json` output against that artifact and fails when the emitter produces a key the schema does not describe",
+        "flaky[], retry{}, coverage{}, per-test trace, and per-test filtered are each described by the schema and exercised by at least one test",
+        "The --compact JSONL line shape (f/n/s/e/x) is described and exercised",
+        "The Output Schema section of ROADMAP.md lists every key the schema artifact describes"
+      ],
+      "out_of_scope": [
+        "Publishing the schema to an external registry or schemastore",
+        "Adding a runtime dependency — a test-only dependency is acceptable",
+        "Designing a schema v2 or changing any existing key"
+      ],
+      "body": "The JSON contract is this library's product, and it has silently drifted from its documentation.\n\nVerified 2026-08-22 against 0.6.1: the \"Output Schema v1\" section of ROADMAP.md is the only schema documentation in the repo (README has no schema section), and it omits three shipped surfaces — the per-test `trace` block added in 0.6.0 (json_encoder.ex:98), the per-test `filtered: true` marker added with Task 18 (filters.ex:85), and the entire `--compact` JSONL key set `f`/`n`/`s`/`e`/`x` (compact_output.ex:82-100). On the test side, `test/golden_test.exs` asserts stacktrace frame shape and little else; nothing pins `flaky[]`, `retry{}`, `trace`, `coverage`, or `filtered`.\n\nThe drift is the predictable outcome of documenting a contract in prose and verifying it by hand. Three additive keys landed across 0.4.0-0.6.0 and none of them reached the doc. Tasks 20 and 23 propose two more.\n\nShip a machine-readable schema artifact plus a test that validates real captured `mix test.json` output against it, so an additive key cannot land undocumented. The artifact doubles as the thing downstream AI consumers can be pointed at instead of prose.\n\nCover every root key the formatter can emit — version, seed, summary, tests, flaky, retry, module_failures, error_groups, coverage, hint — the full test object including trace and filtered, and the compact line shape. Drive the conformance test from real output produced by a run, not from hand-written fixtures: a fixture written by the same person who wrote the schema ratifies the guess instead of testing it.\n",
+      "created_at": "2026-08-22",
+      "scored_at": "2026-08-22",
+      "cross_repo": []
+    },
+    {
+      "id": 34,
+      "phase": 2,
+      "bundle": "infrastructure",
+      "milestone": "v1_0",
+      "status": "pending",
+      "title": "GitHub Actions CI with an Elixir/OTP matrix",
+      "scores": {
+        "d": 3,
+        "b": 8,
+        "u": 6
+      },
+      "eff": 2.33,
+      "dep_layer": 0,
+      "unlocks": 0,
+      "markers": [],
+      "depends_on": [],
+      "acceptance_criteria": [
+        "A workflow runs on push and on pull request and executes the existing `mix ci` gate",
+        "The matrix covers at least the supported floor (Elixir 1.18 / OTP 27) and the current Elixir release",
+        "The subprocess integration suites under test_apps/ run in CI rather than being skipped",
+        "A failing test or a coverage-threshold breach fails the workflow",
+        "README shows the build status"
+      ],
+      "out_of_scope": [
+        "Publishing to Hex from CI",
+        "Adding checks beyond what `mix ci` already runs",
+        "Release automation or changelog generation"
+      ],
+      "body": "There is no `.github/workflows/` directory at all — verified 2026-08-22, the path does not exist.\n\nThe Risk Assessment table has listed \"ExUnit formatter API changes → Mitigation: pin to stable API, test against multiple Elixir versions\" since Phase 1. That mitigation was never implemented. A published Hex package that couples tightly to the ExUnit formatter callbacks, to Mix's coverage internals, and to OTP-27 dynamic trace sessions currently has zero automated regression signal against any Elixir or OTP version other than whatever the maintainer's machine happens to run.\n\nAdd a workflow that runs the existing `mix ci` alias on push and pull request across a matrix of the supported Elixir/OTP range. The floor is Elixir 1.18 / OTP 27 — the built-in `:json` module and `:trace.session_create` both set it. Source the versions from `.tool-versions` where practical rather than duplicating pins that then drift.\n\nThe parts most likely to need workflow-specific handling are the coverage-gated run and the subprocess integration apps under `test_apps/`, which shell out via System.cmd and need their own deps fetched. Make sure they actually execute in CI instead of silently passing as no-ops.\n",
+      "created_at": "2026-08-22",
+      "scored_at": "2026-08-22",
       "cross_repo": []
     }
   ]
