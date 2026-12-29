@@ -1,5 +1,7 @@
 # ExUnitJSON
 
+[![CI](https://github.com/ZenHive/ex_unit_json/actions/workflows/ci.yml/badge.svg)](https://github.com/ZenHive/ex_unit_json/actions/workflows/ci.yml)
+
 AI-friendly JSON test output for ExUnit.
 
 ExUnitJSON provides structured JSON output from `mix test` for use with AI editors like Claude Code, Cursor, and other tools that benefit from machine-parseable test results.
@@ -154,7 +156,13 @@ jq '.tests[] | select(.state == "failed")' /tmp/results.json
 
 ## Requirements
 
-- Elixir 1.18+ (uses built-in `:json` module)
+Requires Elixir 1.18+ / OTP 27+ for the built-in `:json` module.
+
+## Continuous integration
+
+GitHub Actions tests every push and pull request on Elixir/OTP 1.18/27, 1.19/28, and 1.20/29. Each job disables retries, runs the `:coverage_unit` tests without instrumentation, and enforces 90% coverage on the remaining suite, including the Phoenix, Logger, coverage, and umbrella subprocess tests.
+
+The 1.20/29 job also checks formatting, runs static analysis, and audits both the root and Phoenix fixture lockfiles.
 
 ## License
 

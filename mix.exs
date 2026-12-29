@@ -35,21 +35,30 @@ defmodule ExUnitJSON.MixProject do
 
   defp deps do
     [
-      # Dev/Test (pinned to current latest)
+      # Dev/Test
       {:ex_doc, "~> 0.40.3", only: :dev, runtime: false},
       {:credo, "~> 1.7.18", only: [:dev, :test], runtime: false},
       {:sobelow, "~> 0.15.0", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.4.7", only: [:dev, :test], runtime: false},
-      {:dialyzer_json, "~> 0.2.0", only: [:dev, :test], runtime: false},
       {:tidewave, "~> 0.9.0", only: :dev},
-      {:bandit, "~> 1.12.5", only: :dev},
+      {:bandit, "~> 1.16.0", only: :dev},
       {:styler, "~> 1.12.2", only: [:dev, :test], runtime: false},
       {:doctor, "~> 0.23.0", only: :dev, runtime: false},
-      # Analyzer trio (VibeKit baseline)
       {:ex_slop, "~> 0.4.4", only: [:dev, :test], runtime: false},
-      {:ex_dna, "~> 1.5.4", only: [:dev, :test], runtime: false},
-      {:reach, "~> 2.8", only: [:dev, :test], runtime: false}
-    ]
+      {:ex_dna, "~> 1.5.4", only: [:dev, :test], runtime: false}
+    ] ++ analyzer_deps()
+  end
+
+  # DialyzerJSON and Reach (via ExAST) require Elixir 1.19+.
+  defp analyzer_deps do
+    if Version.match?(System.version(), "~> 1.19") do
+      [
+        {:dialyzer_json, "~> 0.2.0", only: [:dev, :test], runtime: false},
+        {:reach, "~> 2.8", only: [:dev, :test], runtime: false}
+      ]
+    else
+      []
+    end
   end
 
   defp aliases do
