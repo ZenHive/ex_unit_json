@@ -170,6 +170,10 @@ mix test.json --quiet --output /tmp/results.json
 jq '.tests[] | select(.state == "failed")' /tmp/results.json
 ```
 
+### Output Schema
+
+The output is specified by a JSON Schema (draft 7) shipped with the package, [`priv/schemas/v1.json`](https://github.com/ZenHive/ex_unit_json/blob/main/priv/schemas/v1.json). It covers the default document and the `--compact` lines. Locate the installed copy with `:code.priv_dir(:ex_unit_json)`. See the [full documentation](https://hexdocs.pm/ex_unit_json/ExUnitJSON.html#module-output-schema-v1) for a description of each field.
+
 ## Requirements
 
 Requires Elixir 1.18+ / OTP 27+ for the built-in `:json` module.

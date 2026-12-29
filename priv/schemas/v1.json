@@ -1,0 +1,375 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "ExUnitJSON output schema v1",
+  "description": "Every JSON value written by `mix test.json`: one `document` by default; with `--compact`, one `compact_test` per line followed by one `compact_summary`. Objects are closed, so this file describes exactly the package version it ships with. Adding a key is not a breaking change and keeps `version` at 1.",
+  "oneOf": [
+    {"$ref": "#/definitions/document"},
+    {"$ref": "#/definitions/compact_test"},
+    {"$ref": "#/definitions/compact_summary"}
+  ],
+  "definitions": {
+    "count": {"type": "integer", "minimum": 0},
+    "nullable_string": {"type": ["string", "null"]},
+    "nullable_count": {"type": ["integer", "null"], "minimum": 0},
+    "percentage": {"type": "number", "minimum": 0, "maximum": 100},
+    "state": {
+      "description": "`invalid` means the module's setup_all failed, so the test never ran.",
+      "enum": ["passed", "failed", "skipped", "excluded", "invalid"]
+    },
+    "parameter_id": {
+      "description": "Fingerprint of the ExUnit `:parameterize` parameters. Only present for parameterized modules.",
+      "type": "string",
+      "pattern": "^[0-9A-F]{32}$"
+    },
+    "document": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "seed", "summary"],
+      "dependencies": {"flaky": ["retry"]},
+      "properties": {
+        "version": {"const": 1},
+        "seed": {"type": ["integer", "null"]},
+        "summary": {"$ref": "#/definitions/summary"},
+        "tests": {
+          "description": "Failed tests, or all tests with `--all`. Omitted with `--summary-only`.",
+          "type": "array",
+          "items": {"$ref": "#/definitions/test"}
+        },
+        "flaky": {
+          "description": "Tests and modules that failed, then passed on retry. Omitted when nothing healed.",
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "oneOf": [
+              {"$ref": "#/definitions/test"},
+              {"$ref": "#/definitions/flaky_module"}
+            ]
+          }
+        },
+        "retry": {"$ref": "#/definitions/retry"},
+        "module_failures": {
+          "description": "Modules that failed as a whole, in setup_all or in an on_exit callback registered there. Omitted when there are none.",
+          "type": "array",
+          "minItems": 1,
+          "items": {"$ref": "#/definitions/module_failure"}
+        },
+        "error_groups": {
+          "description": "Only with `--group-by-error`, sorted by descending count. Omitted when there are none.",
+          "type": "array",
+          "minItems": 1,
+          "items": {"$ref": "#/definitions/error_group"}
+        },
+        "coverage": {"$ref": "#/definitions/coverage"},
+        "hint": {
+          "description": "Suggests `--failed`. Only when previous failures exist and auto-retry is off.",
+          "type": "string"
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total", "passed", "failed", "skipped", "excluded", "invalid", "duration_us", "result"],
+      "properties": {
+        "total": {"$ref": "#/definitions/count"},
+        "passed": {"$ref": "#/definitions/count"},
+        "failed": {"$ref": "#/definitions/count"},
+        "skipped": {"$ref": "#/definitions/count"},
+        "excluded": {"$ref": "#/definitions/count"},
+        "invalid": {"$ref": "#/definitions/count"},
+        "filtered": {
+          "description": "Failed tests matching `--filter-out`. Omitted when zero.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "flaky": {
+          "description": "Number of `flaky` entries. Only present when a retry ran.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "truncated": {
+          "description": "Only present when `--max-failures` stopped the run early.",
+          "const": true
+        },
+        "duration_us": {"$ref": "#/definitions/count"},
+        "result": {"enum": ["passed", "failed"]}
+      }
+    },
+    "test": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "module", "file", "line", "state", "duration_us", "tags", "failures"],
+      "properties": {
+        "name": {"type": "string"},
+        "module": {"type": "string"},
+        "file": {"$ref": "#/definitions/nullable_string"},
+        "line": {"$ref": "#/definitions/nullable_count"},
+        "state": {"$ref": "#/definitions/state"},
+        "duration_us": {"$ref": "#/definitions/count"},
+        "tags": {
+          "description": "User tags. Keys and values are defined by the test suite.",
+          "type": "object"
+        },
+        "failures": {
+          "description": "Empty unless the test failed.",
+          "type": "array",
+          "items": {"$ref": "#/definitions/failure"}
+        },
+        "parameter_id": {"$ref": "#/definitions/parameter_id"},
+        "filtered": {
+          "description": "Only present on failed tests matching `--filter-out`.",
+          "const": true
+        },
+        "trace": {"$ref": "#/definitions/trace"}
+      },
+      "if": {"properties": {"state": {"const": "failed"}}},
+      "else": {
+        "properties": {
+          "failures": {"maxItems": 0},
+          "filtered": false,
+          "trace": false
+        }
+      }
+    },
+    "failure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "message", "stacktrace"],
+      "properties": {
+        "kind": {
+          "description": "`assertion`, `error`, `exit`, `throw`, or any other failure kind as an inspected term, e.g. `{:EXIT, #PID<0.1.0>}` when a linked process exits.",
+          "type": "string"
+        },
+        "message": {"type": "string"},
+        "assertion": {"$ref": "#/definitions/assertion"},
+        "stacktrace": {"type": "array", "items": {"$ref": "#/definitions/frame"}}
+      },
+      "if": {"properties": {"kind": {"const": "assertion"}}},
+      "then": {"required": ["assertion"]},
+      "else": {"properties": {"assertion": false}}
+    },
+    "assertion": {
+      "description": "Inspected, truncated operands. null means ExUnit has no value; an operand that is nil is the string `nil`.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["left", "right", "expr"],
+      "properties": {
+        "left": {"$ref": "#/definitions/nullable_string"},
+        "right": {"$ref": "#/definitions/nullable_string"},
+        "expr": {"$ref": "#/definitions/nullable_string"}
+      }
+    },
+    "frame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["module", "function", "arity", "file", "line", "app"],
+      "properties": {
+        "module": {"$ref": "#/definitions/nullable_string"},
+        "function": {"$ref": "#/definitions/nullable_string"},
+        "arity": {"$ref": "#/definitions/nullable_count"},
+        "file": {"$ref": "#/definitions/nullable_string"},
+        "line": {"$ref": "#/definitions/nullable_count"},
+        "app": {"$ref": "#/definitions/nullable_string"}
+      }
+    },
+    "module_failure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "file", "state", "failures"],
+      "properties": {
+        "name": {"type": "string"},
+        "file": {"$ref": "#/definitions/nullable_string"},
+        "state": {"const": "failed"},
+        "failures": {"type": "array", "items": {"$ref": "#/definitions/failure"}},
+        "parameter_id": {"$ref": "#/definitions/parameter_id"}
+      }
+    },
+    "flaky_module": {
+      "description": "A module_failure that healed on retry, marked with `scope`.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "file", "state", "failures", "scope"],
+      "properties": {
+        "name": {"type": "string"},
+        "file": {"$ref": "#/definitions/nullable_string"},
+        "state": {"const": "failed"},
+        "failures": {"type": "array", "items": {"$ref": "#/definitions/failure"}},
+        "parameter_id": {"$ref": "#/definitions/parameter_id"},
+        "scope": {"const": "module"}
+      }
+    },
+    "retry": {
+      "description": "Only present when an automatic retry ran.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ran", "passes", "retried", "confirmed", "flaky"],
+      "properties": {
+        "ran": {"const": true},
+        "passes": {"type": "integer", "minimum": 1},
+        "retried": {"$ref": "#/definitions/count"},
+        "confirmed": {"$ref": "#/definitions/count"},
+        "flaky": {"$ref": "#/definitions/count"}
+      }
+    },
+    "error_group": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pattern", "count", "example"],
+      "properties": {
+        "pattern": {
+          "description": "First line of the first failure message, cut to 200 characters plus `...`.",
+          "type": "string"
+        },
+        "count": {"type": "integer", "minimum": 1},
+        "example": {"$ref": "#/definitions/error_group_example"}
+      }
+    },
+    "error_group_example": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "module", "file", "line"],
+      "properties": {
+        "name": {"type": "string"},
+        "module": {"type": "string"},
+        "file": {"$ref": "#/definitions/nullable_string"},
+        "line": {"$ref": "#/definitions/nullable_count"}
+      }
+    },
+    "trace": {
+      "description": "Only present on failed tests tagged `trace_messages`.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["messages", "mailboxes", "overflow", "dropped"],
+      "properties": {
+        "messages": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {"$ref": "#/definitions/trace_send"},
+              {"$ref": "#/definitions/trace_receive"}
+            ]
+          }
+        },
+        "mailboxes": {"type": "array", "items": {"$ref": "#/definitions/mailbox"}},
+        "overflow": {
+          "description": "The hard per-test event budget was reached and tracing stopped, so later events are missing.",
+          "type": "boolean"
+        },
+        "dropped": {
+          "description": "Number of oldest events evicted from the ring buffer.",
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "trace_send": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dir", "from", "to", "msg", "t_us"],
+      "properties": {
+        "dir": {"const": "send"},
+        "from": {"type": "string"},
+        "to": {"description": "Inspected pid, port or registered name.", "type": "string"},
+        "msg": {"type": "string"},
+        "t_us": {"description": "Microseconds relative to the first recorded event.", "type": "integer"}
+      }
+    },
+    "trace_receive": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dir", "pid", "msg", "t_us"],
+      "properties": {
+        "dir": {"const": "recv"},
+        "pid": {"type": "string"},
+        "msg": {"type": "string"},
+        "t_us": {"description": "Microseconds relative to the first recorded event.", "type": "integer"}
+      }
+    },
+    "mailbox": {
+      "description": "Best-effort sample of a process still alive near the failure.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pid", "registered", "messages", "approx"],
+      "properties": {
+        "pid": {"type": "string"},
+        "registered": {"$ref": "#/definitions/nullable_string"},
+        "messages": {"type": "array", "items": {"type": "string"}},
+        "approx": {"const": true}
+      }
+    },
+    "coverage": {
+      "description": "Only with `--cover`. Never part of `--compact` output.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total_percentage", "total_lines", "covered_lines", "modules"],
+      "dependencies": {"threshold": ["threshold_met"], "threshold_met": ["threshold"]},
+      "properties": {
+        "total_percentage": {"$ref": "#/definitions/percentage"},
+        "total_lines": {"$ref": "#/definitions/count"},
+        "covered_lines": {"$ref": "#/definitions/count"},
+        "threshold": {"$ref": "#/definitions/percentage"},
+        "threshold_met": {"type": "boolean"},
+        "modules": {"type": "array", "items": {"$ref": "#/definitions/module_coverage"}},
+        "unmeasured_modules": {
+          "description": "Project modules without coverage data. Omitted when empty; `threshold_met` is false while present.",
+          "type": "array",
+          "minItems": 1,
+          "items": {"type": "string"}
+        }
+      }
+    },
+    "module_coverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["module", "file", "percentage", "covered_lines", "uncovered_lines"],
+      "properties": {
+        "module": {"type": "string"},
+        "file": {"type": "string"},
+        "percentage": {"$ref": "#/definitions/percentage"},
+        "covered_lines": {"$ref": "#/definitions/count"},
+        "uncovered_lines": {"type": "array", "items": {"$ref": "#/definitions/count"}}
+      }
+    },
+    "compact_test": {
+      "description": "One `--compact` line per test.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["f", "n", "s"],
+      "properties": {
+        "f": {"description": "file:line", "type": "string"},
+        "n": {"description": "Test name", "type": "string"},
+        "s": {"$ref": "#/definitions/state"},
+        "e": {"description": "First line of the first failure message. Failed tests only.", "type": "string"},
+        "x": {"description": "Only present on failed tests matching `--filter-out`.", "const": true}
+      },
+      "if": {"properties": {"s": {"const": "failed"}}},
+      "else": {"properties": {"e": false, "x": false}}
+    },
+    "compact_summary": {
+      "description": "The last `--compact` line, and the only one with `--summary-only`.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["summary"],
+      "properties": {
+        "summary": {"$ref": "#/definitions/summary"},
+        "module_failures": {
+          "description": "Modules that failed as a whole, in setup_all or in an on_exit callback registered there. Omitted when there are none.",
+          "type": "array",
+          "minItems": 1,
+          "items": {"$ref": "#/definitions/compact_module_failure"}
+        }
+      }
+    },
+    "compact_module_failure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["f", "n", "s"],
+      "properties": {
+        "f": {"description": "File, without a line", "type": ["string", "null"]},
+        "n": {"description": "Module name", "type": "string"},
+        "s": {"const": "failed"},
+        "e": {"description": "First line of the first failure message", "type": "string"}
+      }
+    }
+  }
+}

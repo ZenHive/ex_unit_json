@@ -6,6 +6,10 @@ Completed roadmap tasks. For upcoming work, see [ROADMAP.md](ROADMAP.md).
 
 ## [Unreleased]
 
+### Added
+
+- The output is now specified by a JSON Schema (draft 7) that ships in the package as `priv/schemas/v1.json`. It covers the default document and the `--compact` JSONL lines. The test suite validates real output of every mode against it. The schema documentation in `ExUnitJSON` now matches it, including the previously undocumented `trace`, `filtered`, `parameter_id`, `summary.truncated`, `coverage.unmeasured_modules` and compact keys.
+
 ### Changed
 
 Value fixes to settle schema v1 before 1.0. Keys are unchanged; consumers that matched on the old values need to adjust.
@@ -15,6 +19,11 @@ Value fixes to settle schema v1 before 1.0. Keys are unchanged; consumers that m
 - `nil` tag values are `null` instead of `""`.
 - The Elixir 1.20 internal tag `:test_group` no longer appears in `tags`.
 - `module_failures[].file` is relative to the working directory, like every other `file` field.
+
+Internal helpers cleaned up before 1.0:
+
+- Removed the unused `get_opt/2` and option predicates from `ExUnitJSON.Config`. `get_opts/0` and `retry?/0` remain.
+- `ExUnitJSON.CompactOutput.build_compact_output/1` takes the decoded result document as its only argument.
 
 ### Bug Fixes
 

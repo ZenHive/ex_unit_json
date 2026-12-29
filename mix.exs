@@ -44,6 +44,7 @@ defmodule ExUnitJSON.MixProject do
       {:bandit, "~> 1.16.0", only: :dev},
       {:styler, "~> 1.12.2", only: [:dev, :test], runtime: false},
       {:doctor, "~> 0.23.0", only: :dev, runtime: false},
+      {:ex_json_schema, "~> 0.11.5", only: :test, runtime: false},
       {:ex_slop, "~> 0.4.4", only: [:dev, :test], runtime: false},
       {:ex_dna, "~> 1.5.4", only: [:dev, :test], runtime: false}
     ] ++ analyzer_deps()
@@ -108,7 +109,7 @@ defmodule ExUnitJSON.MixProject do
       # workflow and references to unrelated internal projects. It stays in the
       # repo for the cross-family reviewer, but it is not consumer material and
       # must not ship inside the package tarball.
-      files: ~w(lib .formatter.exs .version mix.exs README.md CHANGELOG.md LICENSE)
+      files: ~w(lib priv .formatter.exs .version mix.exs README.md CHANGELOG.md LICENSE)
     ]
   end
 

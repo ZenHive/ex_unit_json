@@ -13,6 +13,8 @@ defmodule ExUnitJSON do
     that heal are surfaced as `flaky` instead of blocking (opt out with `--no-retry`)
   - **Code coverage** available with `--cover` flag
   - **Coverage gating** with `--cover-threshold N` (fails if overall coverage drops below N)
+  - **Failure-only message tracing** with `@tag trace_messages` (see `ExUnitJSON.Trace`)
+  - **Machine-readable output schema** (JSON Schema) shipped as `priv/schemas/v1.json`
   - All test states: passed, failed, skipped, excluded, invalid
   - Detailed failure information with assertion values and stacktraces
   - Filtering options: `--summary-only`, `--all`, `--failures-only`, `--first-failure`, `--filter-out`, `--group-by-error`, `--quiet`, `--compact`
@@ -26,7 +28,7 @@ defmodule ExUnitJSON do
 
       def deps do
         [
-          {:ex_unit_json, "~> 0.4", only: [:dev, :test], runtime: false}
+          {:ex_unit_json, "~> 0.6", only: [:dev, :test], runtime: false}
         ]
       end
 
@@ -156,7 +158,7 @@ defmodule ExUnitJSON do
         }
       }
 
-  The `threshold` and `threshold_met` fields are only included when using `--cover-threshold`.
+  See the [Coverage Object](#module-coverage-object) for all fields.
 
   Configure modules to ignore in `mix.exs`:
 
@@ -210,6 +212,16 @@ defmodule ExUnitJSON do
 
   ## Output Schema v1
 
+  The output is specified by a JSON Schema (draft 7) that ships with the package and
+  that the test suite checks real output against:
+
+      :ex_unit_json |> :code.priv_dir() |> Path.join("schemas/v1.json")
+
+  Its `document` definition describes the default output, `compact_test` and
+  `compact_summary` describe the lines of `--compact`. Objects are closed except for
+  `tags`, so use the file from the installed version. `version` only changes on
+  breaking changes; new keys are additive. The sections below describe the same schema.
+
   ### Root Object
 
       {
@@ -221,25 +233,28 @@ defmodule ExUnitJSON do
         "retry": { ... },
         "error_groups": [ ... ],
         "module_failures": [ ... ],
+        "coverage": { ... },
         "hint": "..."
       }
 
   | Field | Type | Description |
   |-------|------|-------------|
   | `version` | integer | Schema version (currently 1) |
-  | `seed` | integer | Random seed used for test ordering |
+  | `seed` | integer or null | Random seed used for test ordering |
   | `summary` | object | Aggregate test statistics |
-  | `tests` | array | Individual test results (omitted with `--summary-only`) |
+  | `tests` | array | Failed tests, or all tests with `--all` (omitted with `--summary-only`) |
   | `flaky` | array | Tests that failed then passed on retry (only present when a retry healed something) |
   | `retry` | object | Retry metadata (only present when a retry ran) |
-  | `error_groups` | array | Failures grouped by message (only with `--group-by-error`) |
-  | `module_failures` | array | setup_all failures (only present when failures occur) |
+  | `error_groups` | array | Failures grouped by message (only with `--group-by-error`, when there are failures) |
+  | `module_failures` | array | Modules that failed as a whole (only present when there are any) |
   | `coverage` | object | Code coverage data (included with `--cover`) |
   | `hint` | string | Suggestion to use `--failed` (only present when previous failures exist and auto-retry is off) |
 
   ### Module Failure Object
 
-  Each `module_failures` entry describes a `setup_all` failure:
+  Each `module_failures` entry describes a module that failed as a whole: in
+  `setup_all`, or in an `on_exit` callback registered there. The latter fails the run
+  even when all tests passed.
 
       {
         "name": "MyApp.FlakyTest",
@@ -251,9 +266,10 @@ defmodule ExUnitJSON do
   | Field | Type | Description |
   |-------|------|-------------|
   | `name` | string | Test module name |
-  | `file` | string | Source file path |
+  | `file` | string or null | Source file path |
   | `state` | string | Always `"failed"` |
   | `failures` | array | Failure details (same shape as test failures) |
+  | `parameter_id` | string | Parameter fingerprint (only for parameterized modules, see Test Object) |
 
   ### Retry Object
 
@@ -287,8 +303,6 @@ defmodule ExUnitJSON do
         "skipped": 1,
         "excluded": 0,
         "invalid": 0,
-        "filtered": 0,
-        "flaky": 0,
         "duration_us": 123456,
         "result": "failed"
       }
@@ -303,6 +317,7 @@ defmodule ExUnitJSON do
   | `invalid` | integer | Tests with invalid state |
   | `filtered` | integer | Failed tests matching `--filter-out` patterns (only present when non-zero) |
   | `flaky` | integer | Failures that healed on retry (only present when a retry ran) |
+  | `truncated` | boolean | Always `true`; only present when `--max-failures` stopped the run early |
   | `duration_us` | integer | Total duration in microseconds |
   | `result` | string | `"passed"` or `"failed"` (`"passed"` when all failures healed) |
 
@@ -323,20 +338,23 @@ defmodule ExUnitJSON do
   |-------|------|-------------|
   | `name` | string | Test name |
   | `module` | string | Test module name |
-  | `file` | string | Source file path |
-  | `line` | integer | Line number |
+  | `file` | string or null | Source file path |
+  | `line` | integer or null | Line number |
   | `state` | string | `"passed"`, `"failed"`, `"skipped"`, `"excluded"`, or `"invalid"` (setup_all failed) |
   | `duration_us` | integer | Test duration in microseconds |
   | `tags` | object | Test tags (filtered, no internal ExUnit keys) |
-  | `failures` | array | Failure details (empty for passing tests) |
+  | `failures` | array | Failure details (always present, `[]` unless the test failed) |
+  | `parameter_id` | string | Fingerprint telling the variants of a parameterized test apart (only with ExUnit's `:parameterize`) |
+  | `filtered` | boolean | Always `true`; only present on failed tests matching `--filter-out` |
+  | `trace` | object | Recorded messages (only on failed tests tagged `trace_messages`) |
 
   ### Failure Object
 
       {
         "kind": "assertion",
-        "message": "Assertion with == failed",
+        "message": "\\n\\nAssertion with == failed\\ncode:  assert 1 == 2\\nleft:  1\\nright: 2\\n",
         "assertion": {
-          "expr": "1 == 2",
+          "expr": "assert 1 == 2",
           "left": "1",
           "right": "2"
         },
@@ -346,28 +364,81 @@ defmodule ExUnitJSON do
             "line": 15,
             "module": "MyApp.CalculatorTest",
             "function": "test addition works",
-            "arity": 1
+            "arity": 1,
+            "app": null
           }
         ]
       }
 
   | Field | Type | Description |
   |-------|------|-------------|
-  | `kind` | string | `"assertion"`, `"error"`, `"exit"`, or `"throw"` |
+  | `kind` | string | `"assertion"`, `"error"`, `"exit"`, `"throw"`, or another kind as an inspected term, e.g. `"{:EXIT, #PID<0.1.0>}"` when a linked process exits |
   | `message` | string | Error message |
-  | `assertion` | object | Assertion details (only for assertion failures) |
+  | `assertion` | object | Assertion details (only for kind `"assertion"`) |
   | `stacktrace` | array | Stack frames |
+
+  ### Assertion Object
+
+  | Field | Type | Description |
+  |-------|------|-------------|
+  | `left` | string or null | Left operand, inspected and truncated |
+  | `right` | string or null | Right operand, inspected and truncated |
+  | `expr` | string or null | Source of the assertion, truncated |
+
+  A field is `null` when ExUnit has no value for it, e.g. after `flunk/1`. An operand
+  that is actually `nil` is the string `"nil"`.
 
   ### Stacktrace Frame
 
   | Field | Type | Description |
   |-------|------|-------------|
-  | `file` | string | Source file |
-  | `line` | integer | Line number |
-  | `module` | string | Module name (optional) |
-  | `function` | string | Function name (optional) |
-  | `arity` | integer | Function arity (optional) |
-  | `app` | string | Application name (optional) |
+  | `file` | string or null | Source file |
+  | `line` | integer or null | Line number |
+  | `module` | string or null | Module name |
+  | `function` | string or null | Function name |
+  | `arity` | integer or null | Function arity |
+  | `app` | string or null | Application name |
+
+  ### Trace Object
+
+  Only present on failed tests tagged `trace_messages`, see `ExUnitJSON.Trace`:
+
+      {
+        "messages": [
+          {"dir": "send", "from": "#PID<0.310.0>", "to": "#PID<0.311.0>", "msg": ":ping", "t_us": 0},
+          {"dir": "recv", "pid": "#PID<0.311.0>", "msg": ":ping", "t_us": 12}
+        ],
+        "mailboxes": [
+          {"pid": "#PID<0.311.0>", "registered": "my_server", "messages": [":ping"], "approx": true}
+        ],
+        "overflow": false,
+        "dropped": 0
+      }
+
+  | Field | Type | Description |
+  |-------|------|-------------|
+  | `messages` | array | The last recorded events, bounded by the ring buffer size |
+  | `mailboxes` | array | Processes with unread messages that were still alive near the failure |
+  | `overflow` | boolean | `true` when the hard per-test event budget was reached and tracing stopped, so later events are missing |
+  | `dropped` | integer | Number of oldest events evicted from the ring buffer |
+
+  Messages have `dir`, `msg` (inspected, truncated) and `t_us` (microseconds relative
+  to the first event). `"send"` events add `from` and `to`, `"recv"` events add `pid`.
+
+  Mailboxes have `pid`, `registered` (name or null), `messages` (inspected, truncated)
+  and `approx`, which is always `true`: the snapshot is a best-effort sample.
+
+  ### Coverage Object
+
+  | Field | Type | Description |
+  |-------|------|-------------|
+  | `total_percentage` | number | Covered share of all measured lines |
+  | `total_lines` | integer | Number of measured lines |
+  | `covered_lines` | integer | Number of covered lines |
+  | `threshold` | number | The requested minimum (only with `--cover-threshold`) |
+  | `threshold_met` | boolean | Whether it was reached (only with `--cover-threshold`) |
+  | `modules` | array | `module`, `file`, `percentage`, `covered_lines` and `uncovered_lines` (line numbers) per module |
+  | `unmeasured_modules` | array | Names of modules that could not be measured (omitted when empty); the threshold is never met while present |
 
   ### Error Group Object
 
@@ -388,9 +459,29 @@ defmodule ExUnitJSON do
   |-------|------|-------------|
   | `pattern` | string | First line of the error message (truncated at 200 chars) |
   | `count` | integer | Number of failures with this error |
-  | `example` | object | One example test with this failure |
+  | `example` | object | `name`, `module`, `file` and `line` of one test with this failure (`file` and `line` may be null) |
 
   Groups are sorted by count (descending), so the most common errors appear first.
+
+  ### Compact Output
+
+  `--compact` writes JSONL instead of a single document: one line per test, then a
+  summary line. With `--summary-only` the summary line is the only one.
+
+      {"f":"test/math_test.exs:10","n":"test subtraction","s":"failed","e":"Assertion with == failed"}
+      {"summary":{ ... },"module_failures":[{"f":"test/db_test.exs","n":"DBTest","s":"failed","e":"no database"}]}
+
+  | Field | Type | Description |
+  |-------|------|-------------|
+  | `f` | string | `file:line` |
+  | `n` | string | Test name |
+  | `s` | string | Test state |
+  | `e` | string | First line of the first failure message (only when failed) |
+  | `x` | boolean | Always `true`; only present on failed tests matching `--filter-out` |
+
+  The summary line holds the Summary Object under `summary`. When a module failed
+  as a whole it also has `module_failures`, whose entries use `f` (the file without a line, or
+  null), `n` (the module), `s` and `e`. Coverage is not part of compact output.
 
   ## Examples
 
@@ -450,9 +541,9 @@ defmodule ExUnitJSON do
             "failures": [
               {
                 "kind": "assertion",
-                "message": "Assertion with == failed\\ncode:  5 - 3 == 3\\nleft:  2\\nright: 3",
+                "message": "\\n\\nAssertion with == failed\\ncode:  assert 5 - 3 == 3\\nleft:  2\\nright: 3\\n",
                 "assertion": {
-                  "expr": "5 - 3 == 3",
+                  "expr": "assert 5 - 3 == 3",
                   "left": "2",
                   "right": "3"
                 },
@@ -462,7 +553,8 @@ defmodule ExUnitJSON do
                     "line": 12,
                     "module": "MyApp.MathTest",
                     "function": "test subtraction",
-                    "arity": 1
+                    "arity": 1,
+                    "app": null
                   }
                 ]
               }
@@ -498,11 +590,12 @@ defmodule ExUnitJSON do
     * `ExUnitJSON.ErrorGroups` - Groups failures by error message
     * `ExUnitJSON.Coverage` - Code coverage collection
     * `ExUnitJSON.CompactOutput` - Compact JSONL output format
+    * `ExUnitJSON.Trace` - Opt-in message tracing for failing tests
     * `Mix.Tasks.Test.Json` - Mix task entry point (`mix test.json`)
 
   ## Requirements
 
-  - Elixir 1.18+ (uses built-in `:json` module)
+  - Elixir 1.18+ and OTP 27+ (uses the built-in `:json` module)
 
   ## License
 

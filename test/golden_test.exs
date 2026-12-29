@@ -44,6 +44,7 @@ defmodule ExUnitJSON.GoldenTest do
         assert is_integer(summary["failed"])
         assert is_integer(summary["skipped"])
         assert is_integer(summary["excluded"])
+        assert is_integer(summary["invalid"])
         assert is_integer(summary["duration_us"])
         assert summary["result"] in ["passed", "failed"]
       after
@@ -73,47 +74,36 @@ defmodule ExUnitJSON.GoldenTest do
       end
     end
 
-    test "failure object contains required fields for assertion errors" do
+    test "assertion failures carry kind, message, operands and expression" do
       {test_file, cleanup} = create_golden_test_file(:failing)
 
       try do
         json = run_and_parse([test_file])
-        [test | _] = Enum.filter(json["tests"], &(&1["state"] == "failed"))
-        [failure | _] = test["failures"]
+        assert [%{"state" => "failed", "failures" => [failure]}] = json["tests"]
 
-        # Required failure fields
-        assert is_binary(failure["message"])
-        assert is_list(failure["stacktrace"])
-        assert failure["kind"] in ["assertion", "error", "exit", "throw"]
-
-        # Assertion-specific fields
-        if failure["kind"] == "assertion" do
-          assert Map.has_key?(failure, "assertion")
-          assertion = failure["assertion"]
-          assert is_binary(assertion["expr"])
-          assert is_binary(assertion["left"])
-          assert is_binary(assertion["right"])
-        end
+        assert failure["kind"] == "assertion"
+        assert failure["message"] =~ "Assertion with == failed"
+        assert failure["assertion"] == %{"expr" => "assert 1 == 2", "left" => "1", "right" => "2"}
       after
         cleanup.()
       end
     end
 
-    test "stacktrace frames have correct structure" do
+    test "stacktrace frames point at the failing line" do
       {test_file, cleanup} = create_golden_test_file(:failing)
 
       try do
         json = run_and_parse([test_file])
-        [test | _] = Enum.filter(json["tests"], &(&1["state"] == "failed"))
-        [failure | _] = test["failures"]
+        assert [%{"failures" => [%{"stacktrace" => [frame | _]}]}] = json["tests"]
 
-        # Find a frame with file info
-        frame_with_file = Enum.find(failure["stacktrace"], &Map.has_key?(&1, "file"))
-
-        if frame_with_file do
-          assert is_binary(frame_with_file["file"])
-          assert is_integer(frame_with_file["line"])
-        end
+        assert frame == %{
+                 "module" => "GoldenFailingTest",
+                 "function" => "test fails",
+                 "arity" => 1,
+                 "file" => test_file,
+                 "line" => 4,
+                 "app" => nil
+               }
       after
         cleanup.()
       end
@@ -183,14 +173,11 @@ defmodule ExUnitJSON.GoldenTest do
       try do
         json = run_and_parse([test_file])
 
-        assert Map.has_key?(json, "module_failures")
-        assert json["module_failures"] != []
-
-        [module_failure | _] = json["module_failures"]
-        assert is_binary(module_failure["name"])
-        assert is_binary(module_failure["file"])
+        assert [module_failure] = json["module_failures"]
+        assert module_failure["name"] == "GoldenSetupAllFailureTest"
+        assert module_failure["file"] == test_file
         assert module_failure["state"] == "failed"
-        assert is_list(module_failure["failures"])
+        assert [%{"kind" => "error", "message" => "setup_all intentionally failed"}] = module_failure["failures"]
       after
         cleanup.()
       end
@@ -473,20 +460,10 @@ defmodule ExUnitJSON.GoldenTest do
     {path, cleanup}
   end
 
+  # Decodes stdout as is: anything besides the document fails the test.
   defp run_and_parse(args) do
     project_dir = Path.expand("..", __DIR__)
-
-    {output, _exit_code} =
-      System.cmd("mix", ["test.json" | args],
-        cd: project_dir,
-        stderr_to_stdout: true,
-        env: [{"MIX_ENV", "test"}]
-      )
-
-    # Extract JSON from output (may have compilation messages)
-    case Regex.scan(~r/\{.*"version".*\}/s, output) do
-      [] -> raise "No JSON found in output: #{output}"
-      matches -> matches |> List.last() |> List.first() |> :json.decode()
-    end
+    {stdout, _exit_code} = System.cmd("mix", ["test.json" | args], cd: project_dir, env: [{"MIX_ENV", "test"}])
+    JSON.decode!(stdout)
   end
 end
