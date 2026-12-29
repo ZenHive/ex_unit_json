@@ -20,6 +20,7 @@ defmodule ExUnitJSON.Trace.Recorder do
   alias ExUnitJSON.Trace.Store
 
   @default_cap 50
+  @mailbox_limit 50
   @default_budget 5_000
 
   @trace_flags [:send, :receive, :set_on_spawn, :strict_monotonic_timestamp]
@@ -51,23 +52,17 @@ defmodule ExUnitJSON.Trace.Recorder do
   Blocks until the recorder has written its buffer to the store, then stops it.
 
   Called from an `on_exit` callback so the store write happens-before the formatter
-  reads it at `:test_finished`. The monitored process's `:DOWN` is already enqueued
-  by the time `on_exit` runs, so it is processed before this call — the snapshot is
-  taken while children are still alive. Tolerates an already-stopped recorder.
+  reads it at `:test_finished`. ExUnit owns the on_exit timeout. Propagate
+  recorder failures instead of reporting a successful flush.
   """
   @spec await(pid()) :: :ok
-  def await(recorder) do
-    GenServer.call(recorder, :await)
-  catch
-    :exit, _ -> :ok
-  end
+  def await(recorder), do: GenServer.call(recorder, :await, :infinity)
 
   @impl GenServer
   def init({key, opts}) do
     cap = opts |> Keyword.get(:cap, @default_cap) |> normalize_pos(@default_cap)
     budget = opts |> Keyword.get(:budget, @default_budget) |> normalize_pos(@default_budget)
-    name = :"ex_unit_json_trace_#{:erlang.unique_integer([:positive])}"
-    session = :trace.session_create(name, self(), [])
+    session = :trace.session_create(:ex_unit_json_trace, self(), [])
 
     {:ok,
      %{
@@ -82,7 +77,7 @@ defmodule ExUnitJSON.Trace.Recorder do
        finalized: false,
        first_ts: nil,
        seen: MapSet.new(),
-       reason: nil,
+       test_pid: nil,
        mailboxes: [],
        await_from: nil,
        flush_ref: nil
@@ -93,7 +88,7 @@ defmodule ExUnitJSON.Trace.Recorder do
   def handle_call({:attach, trace_pids, monitor_pid}, _from, state) do
     Enum.each(trace_pids, fn pid -> safe(fn -> :trace.process(state.session, pid, true, @trace_flags) end) end)
     Process.monitor(monitor_pid)
-    {:reply, :ok, %{state | seen: MapSet.put(state.seen, monitor_pid)}}
+    {:reply, :ok, %{state | seen: MapSet.new(trace_pids), test_pid: monitor_pid}}
   end
 
   # Defer the reply: request a trace-delivery confirmation so any in-flight trace
@@ -105,28 +100,37 @@ defmodule ExUnitJSON.Trace.Recorder do
   end
 
   def handle_call(:await, from, state) do
-    ref = safe(fn -> :trace.delivered(state.session, :all) end)
-
-    case ref do
-      ref when is_reference(ref) -> {:noreply, %{state | await_from: from, flush_ref: ref}}
-      # session already gone (e.g. overflow destroyed it) — nothing more to flush
-      _error -> {:stop, :normal, :ok, build_and_store(state)}
+    if state.overflow do
+      {:stop, :normal, :ok, build_and_store(state)}
+    else
+      ref = :trace.delivered(state.session, :all)
+      {:noreply, %{state | await_from: from, flush_ref: ref}}
     end
   end
 
   @impl GenServer
+  # The runner forwards this result to formatters without the sender pid.
+  # Preserve the execution pid while binding the actual variant and time.
+  def handle_info(
+        {:trace_ts, pid, :send, {pid, :test_finished, %ExUnit.Test{module: mod, name: name} = test} = msg, to, ts},
+        %{test_pid: pid, overflow: false, key: {mod, name, _, _, pid}} = state
+      ) do
+    state = %{state | key: {mod, name, test.parameters, test.time, pid}}
+    {:noreply, record(state, %{dir: :send, from: pid, to: to, msg: msg}, pid, ts)}
+  end
+
   def handle_info({:trace_ts, pid, :send, msg, to, ts}, state) do
-    {:noreply, record(state, %{dir: :send, from: pid, to: to, msg: msg}, pid, to, ts)}
+    {:noreply, record(state, %{dir: :send, from: pid, to: to, msg: msg}, pid, ts)}
   end
 
   def handle_info({:trace_ts, pid, :receive, msg, ts}, state) do
-    {:noreply, record(state, %{dir: :receive, pid: pid, msg: msg}, pid, nil, ts)}
+    {:noreply, record(state, %{dir: :receive, pid: pid, msg: msg}, pid, ts)}
   end
 
   # A traced process sent to a dead/unregistered pid — a classic cause of the
   # failure being recorded. Captured as a send so the message flow shows it.
   def handle_info({:trace_ts, pid, :send_to_non_existing_process, msg, to, ts}, state) do
-    {:noreply, record(state, %{dir: :send, from: pid, to: to, msg: msg}, pid, to, ts)}
+    {:noreply, record(state, %{dir: :send, from: pid, to: to, msg: msg}, pid, ts)}
   end
 
   def handle_info({:DOWN, _ref, :process, _pid, reason}, state) do
@@ -134,7 +138,7 @@ defmodule ExUnitJSON.Trace.Recorder do
     # best-effort: ExUnit stops `start_supervised` children between the test process
     # dying and on_exit, so this DOWN handler races that teardown. Deferred to await/1.
     mailboxes = if reason == :normal, do: [], else: snapshot_mailboxes(state)
-    {:noreply, %{state | reason: reason, mailboxes: mailboxes}}
+    {:noreply, %{state | mailboxes: mailboxes}}
   end
 
   def handle_info({:trace_delivered, :all, ref}, %{flush_ref: ref} = state) do
@@ -154,9 +158,9 @@ defmodule ExUnitJSON.Trace.Recorder do
 
   # --- internal ---
 
-  defp record(%{overflow: true} = state, _entry, _pid, _to, _ts), do: state
+  defp record(%{overflow: true} = state, _entry, _pid, _ts), do: state
 
-  defp record(state, entry, pid, to, ts) do
+  defp record(state, entry, pid, ts) do
     if noise?(entry.msg) do
       state
     else
@@ -168,7 +172,7 @@ defmodule ExUnitJSON.Trace.Recorder do
         state
         |> Map.put(:first_ts, first)
         |> Map.update!(:count, &(&1 + 1))
-        |> track_seen(pid, to)
+        |> Map.update!(:seen, &MapSet.put(&1, pid))
         |> push(event)
 
       if state.count >= state.budget, do: stop_tracing(state), else: state
@@ -186,18 +190,9 @@ defmodule ExUnitJSON.Trace.Recorder do
     end
   end
 
-  defp track_seen(state, pid, to) do
-    seen = state.seen |> MapSet.put(pid) |> maybe_put(to)
-    %{state | seen: seen}
-  end
-
-  defp maybe_put(set, nil), do: set
-  defp maybe_put(set, pid) when is_pid(pid), do: MapSet.put(set, pid)
-  defp maybe_put(set, _other), do: set
-
   # On budget overflow, destroying the session is the cheapest way to stop all
   # tracing at once (vs. disabling each pid). Further in-flight events are dropped
-  # by the `overflow: true` guard in `record/5`.
+  # by the `overflow: true` guard in `record/4`.
   defp stop_tracing(state) do
     safe(fn -> :trace.session_destroy(state.session) end)
     %{state | overflow: true}
@@ -227,20 +222,40 @@ defmodule ExUnitJSON.Trace.Recorder do
   # children before on_exit, so this snapshot races that teardown and captures
   # whoever is still up. Snapshots are marked `approx: true` — a near-failure sample,
   # not an authoritative crash dump.
+  # Only attached roots and trace event sources inherit the session. A send
+  # destination can be an unrelated process and must never be inspected.
+  @spec snapshot_mailboxes(map()) :: [map()]
   defp snapshot_mailboxes(state) do
-    state.seen
-    |> Enum.filter(&Process.alive?/1)
-    |> Enum.map(&mailbox_of(&1, state.cap))
-    |> Enum.reject(&(&1 == nil or &1.messages == []))
+    {boxes, _} =
+      Enum.reduce(state.seen, {[], min(state.cap, @mailbox_limit)}, fn pid, {boxes, left} ->
+        case mailbox_of(pid, left) do
+          nil -> {boxes, left}
+          box -> {[box | boxes], left - length(box.messages)}
+        end
+      end)
+
+    boxes
   end
 
+  # :messages copies the entire queue. Keep backlog metadata even after the
+  # shared copy budget is exhausted. The queue can grow between the two calls.
+  @spec mailbox_of(pid(), non_neg_integer()) :: map() | nil
   defp mailbox_of(pid, cap) do
-    case :erlang.process_info(pid, [:messages, :registered_name]) do
-      [{:messages, msgs}, {:registered_name, reg}] ->
-        %{pid: pid, registered: registered(reg), messages: Enum.take(msgs, cap), approx: true}
+    case Process.info(pid, [:message_queue_len, :registered_name]) do
+      [{:message_queue_len, n}, {:registered_name, reg}] when n > 0 ->
+        messages = if n <= cap, do: sample_messages(pid, cap), else: []
+        %{pid: pid, registered: registered(reg), message_queue_len: n, messages: messages, approx: true}
 
       _ ->
         nil
+    end
+  end
+
+  @spec sample_messages(pid(), pos_integer()) :: list()
+  defp sample_messages(pid, cap) do
+    case Process.info(pid, :messages) do
+      {:messages, messages} -> Enum.take(messages, cap)
+      nil -> []
     end
   end
 

@@ -75,7 +75,7 @@ defmodule ExUnitJSON.Formatter do
       :logger.set_handler_config(:default, :level, :error)
     end
 
-    # Owns the cross-process handoff table for @tag trace_messages. Idempotent —
+    # Owns the cross-process handoff store for @tag trace_messages. Idempotent —
     # a traced test's setup may have started it already.
     Store.ensure_started()
 
@@ -158,7 +158,7 @@ defmodule ExUnitJSON.Formatter do
   @spec encode_test_with_trace(ExUnit.Test.t()) :: map()
   defp encode_test_with_trace(%ExUnit.Test{} = test) do
     if Map.get(test.tags, :trace_messages) do
-      trace_data = Store.take({test.module, test.name})
+      trace_data = Store.take(test)
 
       case test.state do
         {:failed, _failures} -> JSONEncoder.encode_test(test, trace_data)

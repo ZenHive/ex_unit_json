@@ -1,5 +1,5 @@
 defmodule ExUnitJSON.TraceTest do
-  # async: false — touches the singleton Store, the named Formatter, and :ex_unit_json env.
+  # async: false — touches the singleton Store and :ex_unit_json env.
   use ExUnit.Case, async: false
 
   alias ExUnitJSON.Formatter
@@ -14,11 +14,10 @@ defmodule ExUnitJSON.TraceTest do
     original = Application.get_env(:ex_unit_json, :opts)
 
     on_exit(fn ->
-      Application.put_env(:ex_unit_json, :opts, original)
-
-      case GenServer.whereis(Formatter) do
-        nil -> :ok
-        pid -> GenServer.stop(pid)
+      if original == nil do
+        Application.delete_env(:ex_unit_json, :opts)
+      else
+        Application.put_env(:ex_unit_json, :opts, original)
       end
     end)
 
@@ -40,6 +39,41 @@ defmodule ExUnitJSON.TraceTest do
 
     test "take/1 returns nil for an unknown key" do
       assert nil == Store.take({:nope, :nope})
+    end
+
+    test "same-parameter executions can be consumed out of order" do
+      test = failed_test(SomeMod, :same, %{trace_messages: true})
+      Store.put({SomeMod, :same, %{}, 100, make_ref()}, :first)
+      Store.put({SomeMod, :same, %{}, 200, make_ref()}, :second)
+      assert Store.take(test) == :first
+      assert Store.take(%{test | time: 200}) == :second
+    end
+
+    test "does not guess when two results are indistinguishable" do
+      test = failed_test(SomeMod, :same, %{trace_messages: true})
+      first = {SomeMod, :same, %{}, 100, make_ref()}
+      second = {SomeMod, :same, %{}, 100, make_ref()}
+      Store.put(first, :first)
+      Store.put(second, :second)
+      assert Store.take(test) == nil
+      assert Store.take(first) == :first
+      assert Store.take(second) == :second
+    end
+
+    test "fallback handles overlapping parameters and repeated setup with additional context" do
+      test = failed_test(SomeMod, :same, %{trace_messages: true})
+      Store.put({SomeMod, :same, %{a: 1}, nil, self()}, :old)
+      Store.put({SomeMod, :same, %{a: 1, setup: true}, nil, self()}, :new)
+      Store.put({SomeMod, :same, %{a: 1, b: 2}, nil, make_ref()}, :specific)
+      assert Store.take(%{test | parameters: %{a: 1, b: 2}}) == :specific
+      assert Store.take(%{test | parameters: %{a: 1}}) == :new
+    end
+
+    test "evicts the oldest unconsumed trace without suite cleanup" do
+      for n <- 1..1_025, do: Store.put(n, n)
+      assert Store.take(1) == nil
+      assert Store.take(2) == 2
+      assert Store.take(1_025) == 1_025
     end
 
     test "clear/0 drops all entries" do
@@ -113,32 +147,33 @@ defmodule ExUnitJSON.TraceTest do
       :ok = Recorder.await(recorder)
 
       data = Store.take(key)
-      assert length(data.messages) <= 3
-      assert data.dropped > 0
+      assert Enum.map(data.messages, & &1.msg) == [{:msg, 19}, {:msg, 20}, :stop]
+      assert data.dropped == 18
     end
 
-    test "best-effort mailbox snapshot for live processes on abnormal exit" do
-      key = {__MODULE__, :recorder_mailbox}
+    test "samples descendants and reports backlogs without copying oversized queues or inspecting external destinations" do
       parent = self()
+      key = make_ref()
 
-      # Stays alive with an unread message (only ever matches :never).
-      sink =
-        spawn(fn ->
-          receive do
-            :never -> :ok
-          end
-        end)
+      sink = fn ->
+        receive do
+          :stop -> :ok
+        end
+      end
 
-      Process.register(sink, :trace_test_sink)
+      external = spawn_link(sink)
+      send(external, :private)
 
-      # The target sends to `sink` (so `sink` enters the traced "seen" set) then
-      # exits abnormally, triggering the snapshot while `sink` is still alive.
       target =
         spawn(fn ->
           receive do
-            {:go, from, s} ->
-              send(from, :go_ack)
-              send(s, :unread_in_sink)
+            :go ->
+              child = spawn(sink)
+              busy = spawn(sink)
+              send(external, :external)
+              send(child, :pending)
+              for n <- 1..4, do: send(busy, n)
+              send(parent, {:ready, child, busy})
 
               receive do
                 :crash -> exit(:boom)
@@ -146,23 +181,30 @@ defmodule ExUnitJSON.TraceTest do
           end
         end)
 
-      {:ok, recorder} = Recorder.start(key, cap: 50)
+      {:ok, recorder} = Recorder.start(key, cap: 3)
       :ok = Recorder.attach(recorder, [target], target)
-      tref = Process.monitor(target)
-
-      send(target, {:go, parent, sink})
-      assert_receive :go_ack
+      ref = Process.monitor(target)
+      send(target, :go)
+      assert_receive {:ready, child, busy}, 1_000
+      on_exit(fn -> for pid <- [child, busy, external], do: send(pid, :stop) end)
+      assert {:message_queue_len, 4} = Process.info(busy, :message_queue_len)
+      assert {:message_queue_len, 2} = Process.info(external, :message_queue_len)
       send(target, :crash)
-      assert_receive {:DOWN, ^tref, :process, ^target, _}, 1_000
-      :ok = Recorder.await(recorder)
+      assert_receive {:DOWN, ^ref, :process, ^target, :boom}, 1_000
+      assert :ok = Recorder.await(recorder)
+      boxes = Map.new(Store.take(key).mailboxes, &{&1.pid, &1})
+      assert map_size(boxes) == 2
+      refute Map.has_key?(boxes, external)
+      assert %{approx: true, messages: [:pending], message_queue_len: 1} = boxes[child]
+      assert %{approx: true, messages: [], message_queue_len: 4} = boxes[busy]
+    end
 
-      data = Store.take(key)
-
-      mailbox = Enum.find(data.mailboxes, &(&1.pid == sink))
-      assert %{approx: true, registered: :trace_test_sink, messages: messages} = mailbox
-      assert :unread_in_sink in messages
-
-      Process.exit(sink, :kill)
+    test "await propagates recorder failure" do
+      {:ok, recorder} = Recorder.start(make_ref())
+      ref = Process.monitor(recorder)
+      Process.exit(recorder, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^recorder, :killed}
+      assert {:noproc, _} = catch_exit(Recorder.await(recorder))
     end
 
     test "hard event budget stops tracing and flags overflow" do
@@ -206,9 +248,9 @@ defmodule ExUnitJSON.TraceTest do
     test "ignores unexpected messages and clamps a non-positive cap" do
       {:ok, recorder} = Recorder.start({__MODULE__, :recorder_misc}, cap: 0)
       send(recorder, :unexpected_message)
-      assert Process.alive?(recorder)
-      # terminate path persists whatever is buffered (here: nothing)
+      assert %{cap: 50} = :sys.get_state(recorder)
       GenServer.stop(recorder)
+      assert %{messages: []} = Store.take({__MODULE__, :recorder_misc})
     end
 
     test "captures a send to a dead process (send_to_non_existing_process)" do
@@ -266,16 +308,138 @@ defmodule ExUnitJSON.TraceTest do
       send(pid, {:ping, parent})
       assert_receive :pong
     end
+  end
 
-    @tag trace_messages: 10
-    test "an integer tag value sets the ring size" do
-      assert true
+  test "concurrent ExUnit variants share a session name and retain separate ten-event rings" do
+    # Delay both formatter lookups until both on_exit callbacks have flushed.
+    code = ~S"""
+    defmodule Variants do
+      use ExUnit.Case, async: true, parameterize: [%{variant: :left}, %{variant: :right}]
+      setup {ExUnitJSON.Trace, :setup}
+
+      @tag trace_messages: 10
+      test "exchange", %{variant: variant} do
+        send(:coordinator, {:ready, self()})
+        assert_receive :go, 5_000
+        for i <- 1..20, do: send(:coordinator, {variant, i})
+        flunk("intentional")
+      end
     end
+
+    run = Task.async(fn -> ExUnit.run() end)
+    pids = for _ <- 1..2 do
+      receive do {:ready, pid} -> pid after 5_000 -> raise "no overlap" end
+    end
+    [_, _] = for {:ex_unit_json_trace, id} <- :trace.session_info(:all), do: id
+    Enum.each(pids, &send(&1, :go))
+    %{failures: 2} = Task.await(run)
+    for _ <- 1..2 do
+      receive do
+        {:done, test} ->
+          {:noreply, %{tests: [encoded]}} =
+            ExUnitJSON.Formatter.handle_cast({:test_finished, test}, %ExUnitJSON.Formatter{})
+          IO.puts(:json.encode(%{variant: test.parameters.variant, trace: encoded.trace}))
+      after
+        1_000 -> raise "missing result"
+      end
+    end
+    """
+
+    results = run_fixture(code)
+    assert Enum.sort(Enum.map(results, & &1["variant"])) == ["left", "right"]
+
+    for %{"variant" => variant, "trace" => trace} <- results do
+      msgs = Enum.map(trace["messages"], & &1["msg"])
+      assert length(msgs) == 10
+      assert trace["dropped"] > 0
+      assert "{:#{variant}, 20}" in msgs
+      refute "{:#{variant}, 1}" in msgs
+      other = if variant == "left", do: "right", else: "left"
+      refute Enum.any?(msgs, &String.starts_with?(&1, "{:#{other},"))
+    end
+  end
+
+  test "duplicate template and module setup preserve the trace for one execution" do
+    code = ~S"""
+    defmodule TracedCase do
+      use ExUnit.CaseTemplate
+      setup {ExUnitJSON.Trace, :setup}
+    end
+
+    defmodule Duplicate do
+      use TracedCase
+      setup {ExUnitJSON.Trace, :setup}
+
+      @tag trace_messages: true
+      test "duplicate" do
+        send(:coordinator, :marker)
+        flunk("intentional")
+      end
+    end
+
+    %{failures: 1} = ExUnit.run()
+    receive do
+      {:done, test} ->
+        %{messages: events} = ExUnitJSON.Trace.Store.take(test)
+        nil = ExUnitJSON.Trace.Store.take(test)
+        IO.puts(:json.encode(Enum.count(events, &(&1.msg == :marker))))
+    after
+      1_000 -> raise "missing result"
+    end
+    """
+
+    assert run_fixture(code) == [1]
+  end
+
+  test "timeout and budget overflow retain each parameterized execution without a result timestamp" do
+    code = ~S"""
+    # Timed-out test supervisors log their expected :killed exit.
+    Logger.configure(level: :critical)
+
+    defmodule Fallback do
+      use ExUnit.Case, async: true, parameterize: [%{variant: :left}, %{variant: :right}]
+      setup {ExUnitJSON.Trace, :setup}
+      @moduletag trace_messages: true
+
+      @tag timeout: 500
+      test "timeout", %{variant: variant} do
+        send(:coordinator, {:marker, variant})
+        receive do :never -> :ok end
+      end
+
+      test "overflow", %{variant: variant} do
+        for _ <- 1..5_100, do: send(:coordinator, {:marker, variant})
+        flunk("intentional")
+      end
+    end
+
+    %{failures: 4} = ExUnit.run()
+    for _ <- 1..4 do
+      receive do
+        {:done, test} ->
+          if test.name == :"test timeout" do
+            {:failed, [{:error, %ExUnit.TimeoutError{}, _}]} = test.state
+          end
+          %{messages: messages, overflow: overflow} = ExUnitJSON.Trace.Store.take(test)
+          markers = for %{msg: {:marker, value}} <- messages, do: value
+          IO.puts(:json.encode([test.name, test.parameters.variant, overflow, Enum.uniq(markers)]))
+      after
+        1_000 -> raise "missing result"
+      end
+    end
+    """
+
+    assert Enum.sort(run_fixture(code)) == [
+             ["test overflow", "left", true, ["left"]],
+             ["test overflow", "right", true, ["right"]],
+             ["test timeout", "left", false, ["left"]],
+             ["test timeout", "right", false, ["right"]]
+           ]
   end
 
   describe "Formatter + encoder integration" do
     test "failing traced test emits a trace block" do
-      key = {SomeMod, :"test fails with trace"}
+      key = {SomeMod, :"test fails with trace", %{}, 100, make_ref()}
       Store.put(key, sample_trace())
 
       output =
@@ -289,7 +453,7 @@ defmodule ExUnitJSON.TraceTest do
     end
 
     test "passing traced test discards the trace block" do
-      key = {SomeMod, :"test passes with trace"}
+      key = {SomeMod, :"test passes with trace", %{}, 100, make_ref()}
       Store.put(key, sample_trace())
 
       output =
@@ -341,6 +505,33 @@ defmodule ExUnitJSON.TraceTest do
 
   # --- helpers ---
 
+  @spec run_fixture(String.t()) :: list()
+  defp run_fixture(body) do
+    code =
+      ~S"""
+      ExUnit.start(autorun: false, formatters: [Relay], max_cases: 2)
+      Process.register(self(), :coordinator)
+      Code.ensure_loaded!(Exception)
+      Code.ensure_loaded!(ExUnit.AssertionError)
+
+      defmodule Relay do
+        use GenServer
+        def init(_), do: {:ok, nil}
+        def handle_cast({:test_finished, test}, state) do
+          send(:coordinator, {:done, test})
+          {:noreply, state}
+        end
+        def handle_cast(_, state), do: {:noreply, state}
+      end
+
+      """ <> body
+
+    path = Application.app_dir(:ex_unit_json, "ebin")
+    {output, status} = System.cmd("elixir", ["--erl", "+S 2", "-pa", path, "-e", code], stderr_to_stdout: true)
+    assert status == 0, output
+    output |> String.split("\n", trim: true) |> Enum.map(&:json.decode/1)
+  end
+
   defp sample_trace do
     %{
       messages: [
@@ -376,16 +567,14 @@ defmodule ExUnitJSON.TraceTest do
   defp run_formatter(tests, extra_opts \\ []) do
     output_file = Path.join(System.tmp_dir!(), "trace_test_#{:erlang.unique_integer([:positive])}.json")
     Application.put_env(:ex_unit_json, :opts, [output: output_file] ++ extra_opts)
-    {:ok, pid} = Formatter.start_link()
-
+    pid = start_supervised!({Formatter, []})
+    on_exit(fn -> File.rm(output_file) end)
     Enum.each(tests, fn test -> GenServer.cast(pid, {:test_finished, test}) end)
 
     GenServer.cast(pid, {:suite_finished, %{async: 1000, sync: 500}})
     GenServer.call(pid, :get_state)
 
-    {:ok, content} = File.read(output_file)
-    File.rm!(output_file)
-    :json.decode(content)
+    output_file |> File.read!() |> :json.decode()
   end
 
   defp single_test(%{"tests" => [test]}), do: test

@@ -69,6 +69,7 @@ defmodule ExUnitJSON.Trace do
     end
   end
 
+  @spec start_trace(map(), term()) :: :ok
   defp start_trace(context, value) do
     Store.ensure_started()
     test_pid = self()
@@ -81,8 +82,11 @@ defmodule ExUnitJSON.Trace do
     :ok
   end
 
-  defp test_key(context), do: {context.module, context.test}
+  # Keep a fallback for tests killed before they send their result to ExUnit.
+  @spec test_key(map()) :: tuple()
+  defp test_key(context), do: {context.module, context.test, context, nil, self()}
 
+  @spec supervisor_pids() :: [pid()]
   defp supervisor_pids do
     case ExUnit.fetch_test_supervisor() do
       {:ok, pid} -> [pid]
