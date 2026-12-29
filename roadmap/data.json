@@ -901,7 +901,7 @@
       "phase": 2,
       "bundle": "infrastructure",
       "milestone": "v1_0",
-      "status": "pending",
+      "status": "done",
       "title": "Machine-readable output schema + conformance test",
       "scores": {
         "d": 5,
@@ -930,9 +930,16 @@
         "Adding a runtime dependency — a test-only dependency is acceptable",
         "Designing a schema v2"
       ],
+      "shipped_in": "ac8289e76abd4458db7b5a681dc0119927b98fab",
       "body": "The JSON contract is this library's product, and prose documentation has repeatedly drifted from actual emitter output.\n\nRefined 2026-12-29 (3-model review, correcting stale 2026-08-22 premises): commit `c0e0949` already added `trace`, `filtered`, and `--compact` sections to `ROADMAP.md`, and `lib/ex_unit_json.ex` carries a second extensive Output Schema v1 section (previously overlooked by this task). Remaining verified drifts between emitter and docs:\n- `ROADMAP.md` swaps `trace.overflow` (actually hard event budget reached) and `trace.dropped` (actually ring-buffer evictions).\n- `ROADMAP.md` says `failures` appears only when failed, whereas `JSONEncoder` emits `failures: []` on passing tests (`lib/ex_unit_json.ex` is right).\n- `ROADMAP.md` omits `covered_lines` per module and `threshold`/`threshold_met` in Coverage.\n- `lib/ex_unit_json.ex` omits `trace`, `filtered`, `--compact`, and `ExUnitJSON.Trace`, still shows `~> 0.4`, and narrows `failure.kind` to 4 literals even though `encode_failure_kind/2` emits inspected terms for linked exits.\n- `test/golden_test.exs` currently wraps assertions behind `if` guards that can pass vacuously and strips stdout noise with a regex before decoding.\n\nShip a machine-readable schema artifact inside the Hex package, reconcile `ROADMAP.md` and `lib/ex_unit_json.ex` against it, and enforce strict conformance (plus negative controls) on real unmodified output once the v1 value/verdict/umbrella/coverage tasks land.\n\nBefore starting, inspect `.agents/skills/`, `.claude/skills/`, and global skills, load and apply all matching skills (`code-style`, `elixir-idioms`, `testing`, `ex-unit-json`), and report which skills were applied.\n",
       "created_at": "2026-08-22",
+      "done_at": "2026-12-29",
       "scored_at": "2026-12-29",
+      "implemented": "Shipped machine-readable JSON Schema draft-7 artifact at priv/schemas/v1.json (included in Hex package files) covering standard documents and --compact JSONL lines, added strict unmodified-output conformance and negative-control suite in test/schema_conformance_test.exs (using test-only ex_json_schema), tightened test/golden_test.exs (removed vacuous if guards and regex preamble stripping), and reconciled ROADMAP.md, lib/ex_unit_json.ex, README.md, and CHANGELOG.md with the emitter.",
+      "delivered_by": "claude",
+      "verified": true,
+      "verified_by": "codex",
+      "verification_ref": "herdr-review:rev-t33",
       "cross_repo": []
     },
     {

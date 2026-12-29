@@ -616,10 +616,10 @@ id = 33
 phase = 2
 bundle = "infrastructure"
 milestone = "v1_0"
-status = "pending"
+status = "done"
 title = "Machine-readable output schema + conformance test"
-assignee = "claude"
 scores = { d = 5, b = 10, u = 9 }
+depends_on = [35, 36, 32]
 acceptance_criteria = [
   "A machine-readable JSON Schema artifact describing the v1 output (standard document and --compact JSONL lines) lives in the repo and ships in the Hex package tarball",
   "Conformance tests validate raw, unmodified real `mix test.json` stdout/file output (no regex stripping of preamble) against the schema artifact across green, failing, flaky/retry, module_failures, coverage, trace, filtered, error_groups, hint, and compact runs",
@@ -632,6 +632,7 @@ out_of_scope = [
   "Adding a runtime dependency — a test-only dependency is acceptable",
   "Designing a schema v2",
 ]
+assignee = "claude"
 body = """
 The JSON contract is this library's product, and prose documentation has repeatedly drifted from actual emitter output.
 
@@ -646,9 +647,15 @@ Ship a machine-readable schema artifact inside the Hex package, reconcile `ROADM
 
 Before starting, inspect `.agents/skills/`, `.claude/skills/`, and global skills, load and apply all matching skills (`code-style`, `elixir-idioms`, `testing`, `ex-unit-json`), and report which skills were applied.
 """
+implemented = "Shipped machine-readable JSON Schema draft-7 artifact at priv/schemas/v1.json (included in Hex package files) covering standard documents and --compact JSONL lines, added strict unmodified-output conformance and negative-control suite in test/schema_conformance_test.exs (using test-only ex_json_schema), tightened test/golden_test.exs (removed vacuous if guards and regex preamble stripping), and reconciled ROADMAP.md, lib/ex_unit_json.ex, README.md, and CHANGELOG.md with the emitter."
+delivered_by = "claude"
+verified = true
+verified_by = "codex"
+verification_ref = "herdr-review:rev-t33"
 created_at = "2026-08-22"
 scored_at = "2026-12-29"
-depends_on = [35, 36, 32]
+done_at = "2026-12-29"
+shipped_in = "ac8289e76abd4458db7b5a681dc0119927b98fab"
 
 [[task]]
 id = 34

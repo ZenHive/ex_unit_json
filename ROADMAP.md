@@ -28,11 +28,11 @@
 - No external dependencies for core functionality
 
 <!-- FOCUS:BEGIN -->
-**Focus phase:** 2 — Future Enhancements (15 of 26 done · 0 in progress)
+**Focus phase:** 2 — Future Enhancements (16 of 26 done · 0 in progress)
 
-**Last shipped:** Task 32 — Deliver one coherent JSON document across umbrella, quiet, output, and --cover modes, Task 34 — GitHub Actions CI matrix and dev/fixture dependency advisory remediation, Task 35 — Preserve trustworthy suite verdicts across retries and Mix exit policies, Task 36 — Make JSON encoding total and settle v1 value semantics, Task 37 — Harden BEAM message tracing isolation and resource lifecycle on 2026-12-29
+**Last shipped:** Task 32 — Deliver one coherent JSON document across umbrella, quiet, output, and --cover modes, Task 33 — Machine-readable output schema + conformance test, Task 34 — GitHub Actions CI matrix and dev/fixture dependency advisory remediation, Task 35 — Preserve trustworthy suite verdicts across retries and Mix exit policies, Task 36 — Make JSON encoding total and settle v1 value semantics, Task 37 — Harden BEAM message tracing isolation and resource lifecycle on 2026-12-29
 
-**Up next:** Task 33 — Machine-readable output schema + conformance test [D:5/B:10/U:9 → Eff:1.9] 🚀
+**Up next:** Task 23 — Expose exception module name in structured failures [D:3/B:6/U:4 → Eff:1.67] 🚀
 <!-- FOCUS:END -->
 
 <!-- MILESTONES:BEGIN -->
@@ -41,7 +41,7 @@
 - **target_version:** 1.0.0
 - **status:** 🔄 active
 - **hypothesis:** Tests whether AI agents and CI can act on mix test.json output alone: its verdict and exit code agree with mix test (except intentional flaky healing), every invocation yields one valid document across single-app and umbrella projects, and a shipped machine-readable schema describes every emitted key.
-- **pinned tasks:** 4/5 done
+- **pinned tasks:** 5/5 done
 <!-- MILESTONES:END -->
 
 ---
@@ -112,7 +112,7 @@ additive by design — the conformance test makes adding a key safe.
 | Task 30 | ✅ | 🎁 **failed_iteration** · Automatic retry-on-flaky (default ON) [D:7/B:9/U:9 → Eff:1.29?] 📋 |
 | Task 31 | ✅ | 🎁 **future** · BEAM message flight-recorder (@tag trace_messages) [D:7/B:6/U:5 → Eff:0.79?] ⚠️ |
 | Task 32 | ✅ | 🎁 **infrastructure** · 🚀 **v1_0** · 🐛 Deliver one coherent JSON document across umbrella, quiet, output, and --cover modes [D:7/B:9/U:9 → Eff:1.29] 📋 |
-| Task 33 | ⬜ | 🎁 **infrastructure** · 🚀 **v1_0** · Machine-readable output schema + conformance test [D:5/B:10/U:9 → Eff:1.9] 🚀 |
+| Task 33 | ✅ | 🎁 **infrastructure** · 🚀 **v1_0** · Machine-readable output schema + conformance test [D:5/B:10/U:9 → Eff:1.9] 🚀 |
 | Task 34 | ✅ | 🎁 **infrastructure** · 🚀 **v1_0** · 🔒 GitHub Actions CI matrix and dev/fixture dependency advisory remediation [D:4/B:9/U:9 → Eff:2.25] 🎯 |
 | Task 35 | ✅ | 🎁 **failed_iteration** · 🚀 **v1_0** · 🐛 Preserve trustworthy suite verdicts across retries and Mix exit policies [D:6/B:10/U:10 → Eff:1.67] 🚀 |
 | Task 36 | ✅ | 🎁 **output_fields** · 🚀 **v1_0** · 🐛 Make JSON encoding total and settle v1 value semantics [D:4/B:9/U:8 → Eff:2.12] 🎯 |
