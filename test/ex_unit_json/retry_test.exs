@@ -169,9 +169,14 @@ defmodule ExUnitJSON.RetryTest do
   end
 
   describe "merge/2 — module failures (setup_all)" do
-    test "a cleared setup_all failure becomes a flaky module" do
-      run1 = doc([], module_failures: [module_failure("FlakyModuleTest")])
-      run2 = doc([])
+    test "a verified setup_all failure becomes a flaky module" do
+      run1 =
+        doc([test_map("FlakyModuleTest", "a", "invalid")],
+          invalid: 1,
+          module_failures: [module_failure("FlakyModuleTest")]
+        )
+
+      run2 = doc([test_map("FlakyModuleTest", "a", "passed")])
 
       merged = Retry.merge(run1, run2)
 
@@ -182,6 +187,35 @@ defmodule ExUnitJSON.RetryTest do
       assert flaky["scope"] == "module"
       assert merged["retry"]["confirmed"] == 0
       assert merged["retry"]["flaky"] == 1
+    end
+
+    test "stale skipped and excluded entries do not block verified setup_all recovery" do
+      inactive = [test_map("M", "b", "skipped"), test_map("M", "c", "excluded")]
+      first = doc([test_map("M", "a", "invalid") | inactive], invalid: 1, module_failures: [module_failure("M")])
+      second = doc([test_map("M", "a", "passed") | inactive])
+      merged = Retry.merge(first, second)
+      assert %{"result" => "passed", "invalid" => 0, "passed" => 1} = merged["summary"]
+      assert [%{"scope" => "module"}] = merged["flaky"]
+      refute merged["module_failures"]
+    end
+
+    test "a retry invalidation cannot count the original failure twice" do
+      first = doc([test_map("M", "a", "failed")])
+      second = doc([test_map("M", "a", "invalid")], invalid: 1, module_failures: [module_failure("M")])
+      merged = Retry.merge(first, second)
+      assert %{"total" => 1, "failed" => 1, "invalid" => 0, "result" => "failed"} = merged["summary"]
+      assert merged["tests"] == first["tests"]
+    end
+
+    test "distinct invalid tests across runs remain individually counted" do
+      second = doc([test_map("N", "b", "invalid")], invalid: 1)
+
+      for previous <- [[], [test_map("N", "b", "passed")]] do
+        first = doc([test_map("M", "a", "invalid") | previous], invalid: 1)
+        merged = Retry.merge(first, second)
+        assert %{"total" => 2, "passed" => 0, "failed" => 0, "invalid" => 2} = merged["summary"]
+        assert Enum.map(merged["tests"], & &1["state"]) == ["invalid", "invalid"]
+      end
     end
 
     test "a recurring setup_all failure stays confirmed" do
@@ -197,13 +231,55 @@ defmodule ExUnitJSON.RetryTest do
       assert merged["retry"]["confirmed"] == 1
     end
 
-    test "healed module clears the stale invalid count" do
+    test "an empty retry cannot clear hidden invalid tests" do
       run1 = doc([], module_failures: [module_failure("FlakyModuleTest")], invalid: 3)
       run2 = doc([])
 
       merged = Retry.merge(run1, run2)
 
-      assert merged["summary"]["invalid"] == 0
+      assert merged["summary"]["invalid"] == 3
+      assert merged["summary"]["result"] == "failed"
+      assert merged["module_failures"] == run1["module_failures"]
+      refute merged["flaky"]
+    end
+
+    test "partial verification and unrelated passes cannot heal a module" do
+      run1 =
+        doc([test_map("M", "a", "invalid"), test_map("M", "b", "invalid")],
+          invalid: 2,
+          module_failures: [module_failure("M")]
+        )
+
+      run2 = doc([test_map("M", "a", "passed"), test_map("Other", "b", "passed")])
+      merged = Retry.merge(run1, run2)
+      assert %{"invalid" => 1, "passed" => 1, "result" => "failed"} = merged["summary"]
+      assert merged["module_failures"] == run1["module_failures"]
+      refute merged["flaky"]
+    end
+
+    test "new module and test failures remain visible" do
+      run1 = doc([test_map("M", "a", "failed"), test_map("M", "b", "passed")])
+
+      run2 =
+        doc([test_map("M", "a", "passed"), test_map("M", "b", "failed")],
+          module_failures: [module_failure("New")]
+        )
+
+      merged = Retry.merge(run1, run2)
+      assert %{"failed" => 1, "passed" => 0, "result" => "failed"} = merged["summary"]
+      assert merged["module_failures"] == run2["module_failures"]
+      assert [%{"name" => "b", "state" => "failed"}] = merged["tests"]
+    end
+
+    test "duplicate keys in either pass cannot confirm healing" do
+      failure = test_map("M", "a", "failed")
+      pass = test_map("M", "a", "passed")
+
+      for {first, second} <- [{[failure, pass], [pass]}, {[failure], [pass, failure]}, {[failure], [pass, pass]}] do
+        merged = Retry.merge(doc(first), doc(second))
+        assert %{"failed" => 1, "result" => "failed"} = merged["summary"]
+        refute merged["flaky"]
+      end
     end
   end
 
@@ -268,10 +344,12 @@ defmodule ExUnitJSON.RetryTest do
       assert confirmed["failures"] == [%{"message" => "run2 detail"}]
     end
 
-    test "failures-only: run-2 failures from a healed setup_all are surfaced, heals counted" do
-      # Default output hides invalid tests: run 1's array is empty even though
-      # the setup_all failure invalidated 2 tests.
-      run1 = doc([], module_failures: [module_failure("FlakyModuleTest")], invalid: 2)
+    test "retry buffer resolves invalid tests individually, including new failures" do
+      run1 =
+        doc([test_map("FlakyModuleTest", "test a", "invalid"), test_map("FlakyModuleTest", "test b", "invalid")],
+          module_failures: [module_failure("FlakyModuleTest")],
+          invalid: 2
+        )
 
       # Run 2 (--failed --all): setup_all healed; one test passes, one fails.
       run2 =
@@ -286,7 +364,8 @@ defmodule ExUnitJSON.RetryTest do
       assert merged["summary"]["failed"] == 1
       assert merged["summary"]["invalid"] == 0
       assert merged["summary"]["passed"] == 1
-      assert [%{"name" => "test b", "state" => "failed"}] = merged["tests"]
+      assert [%{"state" => "passed"}, %{"name" => "test b", "state" => "failed"}] = merged["tests"]
+      assert merged["module_failures"] == run1["module_failures"]
     end
 
     test "partial heal: healed module's invalid count clears even when an unrelated failure is confirmed" do
@@ -294,7 +373,10 @@ defmodule ExUnitJSON.RetryTest do
       # an unrelated test stays confirmed — the stale invalid count must not survive.
       run1 =
         doc(
-          [test_map("OtherTest", "stays red", "failed")],
+          [
+            test_map("OtherTest", "stays red", "failed")
+            | Enum.map(~w(a b c), &test_map("FlakyModuleTest", "test " <> &1, "invalid"))
+          ],
           module_failures: [module_failure("FlakyModuleTest")],
           invalid: 3
         )

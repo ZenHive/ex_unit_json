@@ -652,7 +652,7 @@ defmodule Mix.Tasks.Test.JsonTest do
         # Tests still pass - file write error is handled gracefully
         assert exit_code == 0
         # Error message should appear in output (stderr merged with stdout)
-        assert output =~ "Error" or output =~ "Failed to write"
+        assert length(Regex.scan(~r/Failed to write JSON output/, output)) == 1
       after
         cleanup.()
       end
@@ -938,6 +938,295 @@ defmodule Mix.Tasks.Test.JsonTest do
         cleanup.()
       end
     end
+  end
+
+  describe "integration: suite verdicts" do
+    @tag :integration
+    test "a passing parameter cannot heal a deterministic failure" do
+      json =
+        verdict(
+          """
+          use ExUnit.Case, parameterize: [%{ok: true}, %{ok: false}]
+          test "variant", %{ok: ok}, do: assert(ok)
+          """,
+          [],
+          2
+        )
+
+      assert %{"result" => "failed", "failed" => 1, "passed" => 1} = json["summary"]
+      assert [%{"state" => "failed"}] = json["tests"]
+      assert json["retry"]["confirmed"] == 1
+      refute json["flaky"]
+    end
+
+    @tag :integration
+    test "a different singleton parameter cannot verify the missing variant" do
+      json =
+        verdict(
+          """
+          use ExUnit.Case, parameterize: [%{ok: "--failed" in System.argv()}]
+          test "variant", %{ok: ok}, do: assert(ok)
+          """,
+          [],
+          2
+        )
+
+      assert %{"result" => "failed", "failed" => 1} = json["summary"]
+      assert json["retry"]["confirmed"] == 1
+      refute json["flaky"]
+    end
+
+    @tag :integration
+    test "max failures leaves a truncated run red" do
+      json =
+        verdict(
+          """
+          use ExUnit.Case
+          test "first", do: assert("--failed" in System.argv())
+          test "second", do: flunk("never reached")
+          """,
+          ["--seed", "0", "--max-failures", "1"],
+          2
+        )
+
+      assert %{"result" => "failed", "total" => 1, "failed" => 1} = json["summary"]
+      assert [%{"name" => "test first"}] = json["tests"]
+      refute json["flaky"]
+    end
+
+    @tag :integration
+    test "first-run compiler warnings survive a passing retry" do
+      json =
+        verdict(
+          """
+          use ExUnit.Case
+          if "--failed" not in System.argv() do
+            def warning(unused), do: :ok
+          end
+          test "heals", do: assert("--failed" in System.argv())
+          """,
+          ["--warnings-as-errors"],
+          3
+        )
+
+      assert %{"result" => "failed", "flaky" => 1} = json["summary"]
+      assert [%{"name" => "test heals"}] = json["flaky"]
+    end
+
+    @tag :integration
+    test "a compiler warning only on retry also prevents a green verdict" do
+      json =
+        verdict(
+          """
+          use ExUnit.Case
+          if "--failed" in System.argv() do
+            def warning(unused), do: :ok
+          end
+          test "heals", do: assert("--failed" in System.argv())
+          """,
+          ["--warnings-as-errors"],
+          2
+        )
+
+      assert %{"result" => "failed", "flaky" => 1} = json["summary"]
+    end
+
+    @tag :integration
+    test "a new module failure on retry remains visible after the test passes" do
+      json =
+        verdict(
+          """
+          use ExUnit.Case
+          setup_all do
+            if "--failed" in System.argv(), do: on_exit(fn -> flunk("retry cleanup") end)
+            :ok
+          end
+          test "heals", do: assert("--failed" in System.argv())
+          """,
+          [],
+          2
+        )
+
+      assert %{"result" => "failed", "flaky" => 1, "failed" => 0} = json["summary"]
+      assert [%{"name" => "SuiteVerdictTest"}] = json["module_failures"]
+    end
+
+    @tag :integration
+    test "on_exit failure with no manifest entries cannot heal on an empty retry" do
+      json =
+        verdict(
+          """
+          use ExUnit.Case
+          setup_all do
+            on_exit(fn -> flunk("cleanup failed") end)
+            :ok
+          end
+          test "passes", do: assert(true)
+          """,
+          [],
+          2
+        )
+
+      assert %{"result" => "failed", "passed" => 1, "failed" => 0, "invalid" => 0} = json["summary"]
+      assert [%{"name" => "SuiteVerdictTest"}] = json["module_failures"]
+      assert json["retry"]["confirmed"] == 1
+      refute json["flaky"]
+    end
+
+    @tag :integration
+    test "a missing invalid test keeps its module red" do
+      json =
+        verdict(
+          """
+          use ExUnit.Case
+          setup_all do
+            if "--failed" not in System.argv(), do: flunk("setup failed")
+            :ok
+          end
+          test "verified", do: assert(true)
+          if "--failed" not in System.argv() do
+            test "missing", do: assert(true)
+          end
+          """,
+          [],
+          2
+        )
+
+      assert %{"result" => "failed", "invalid" => 1, "passed" => 1} = json["summary"]
+      assert [%{"name" => "SuiteVerdictTest"}] = json["module_failures"]
+      refute json["flaky"]
+    end
+
+    @tag :integration
+    test "retry exposes a failure previously blocked by setup_all" do
+      json =
+        verdict(
+          """
+          use ExUnit.Case
+          setup_all do
+            if "--failed" not in System.argv(), do: flunk("setup failed")
+            :ok
+          end
+          test "new failure", do: flunk("now visible")
+          """,
+          [],
+          2
+        )
+
+      assert %{"result" => "failed", "invalid" => 0, "failed" => 1} = json["summary"]
+      assert [%{"name" => "test new failure", "state" => "failed"}] = json["tests"]
+      refute json["flaky"]
+    end
+
+    @tag :integration
+    test "clean verification of all invalid tests heals setup_all" do
+      json =
+        verdict(
+          """
+          use ExUnit.Case
+          setup_all do
+            if "--failed" not in System.argv(), do: flunk("setup failed")
+            :ok
+          end
+          test "verified", do: assert(true)
+          """,
+          [],
+          0
+        )
+
+      assert %{"result" => "passed", "invalid" => 0, "passed" => 1} = json["summary"]
+      assert [%{"scope" => "module"}] = json["flaky"]
+      assert json["tests"] == []
+    end
+
+    @tag :integration
+    test "warnings-as-errors rejects passing tests with and without retries" do
+      for args <- [[], ["--no-retry"]] do
+        json =
+          verdict(
+            """
+            use ExUnit.Case
+            def warning(unused), do: :ok
+            test "passes", do: assert(true)
+            """,
+            ["--warnings-as-errors" | args],
+            1
+          )
+
+        assert %{"result" => "failed", "passed" => 1, "failed" => 0} = json["summary"]
+      end
+    end
+
+    @tag :integration
+    test "unmatched paths emit a failed empty document even without quiet mode" do
+      for mode <- ["--no-retry", "--summary-only"] do
+        {output, status} = run_mix_test_json([mode, "test/nope_test.exs"])
+        assert status == 1, output
+        assert {:ok, json} = decode_json(output), output
+        assert %{"result" => "failed", "total" => 0} = json["summary"]
+        if mode == "--summary-only", do: refute(Map.has_key?(json, "tests")), else: assert(json["tests"] == [])
+      end
+    end
+
+    @tag :integration
+    test "a second stale run with no changes emits an empty successful document" do
+      {path, cleanup} =
+        create_temp_test_file("""
+        defmodule StaleSelectionTest do
+          use ExUnit.Case
+          test "passes", do: assert(true)
+        end
+        """)
+
+      on_exit(cleanup)
+
+      for expected <- [1, 0] do
+        {output, status} = run_mix_test_json(["--no-retry", "--stale", path])
+        assert status == 0, output
+        assert {:ok, json} = decode_json(output), output
+        assert %{"total" => ^expected, "result" => "passed"} = json["summary"]
+      end
+    end
+
+    @tag :integration
+    test "--only with no matches fails" do
+      json =
+        verdict(
+          """
+          use ExUnit.Case
+          test "excluded", do: assert(true)
+          """,
+          ["--only", "absent"],
+          1
+        )
+
+      assert %{"result" => "failed", "excluded" => 1} = json["summary"]
+    end
+
+    @tag :integration
+    test "--failed with no matching manifest entries emits an empty successful document" do
+      json =
+        verdict(
+          """
+          use ExUnit.Case
+          test "not selected", do: flunk("unexpected run")
+          """,
+          ["--failed"],
+          0
+        )
+
+      assert %{"result" => "passed", "total" => 0} = json["summary"]
+      assert json["tests"] == []
+    end
+  end
+
+  defp verdict(body, args, expected_status) do
+    {path, cleanup} = create_temp_test_file("defmodule SuiteVerdictTest do\n" <> body <> "\nend")
+    on_exit(cleanup)
+    {output, status} = run_mix_test_json([path, "--quiet" | args])
+    assert status == expected_status, output
+    assert {:ok, json} = decode_json(output), output
+    json
   end
 
   describe "integration: auto-retry-on-flaky" do

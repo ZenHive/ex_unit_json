@@ -89,7 +89,14 @@ defmodule ExUnitJSON.Formatter do
   end
 
   def handle_cast({:test_finished, %ExUnit.Test{} = test}, state) do
-    encoded_test = encode_test_with_trace(test)
+    # ExUnit attaches setup_all parameters to the failed module for invalid tests.
+    parameters =
+      case test.state do
+        {:invalid, %ExUnit.TestModule{parameters: params}} -> params
+        _ -> test.parameters
+      end
+
+    encoded_test = test |> encode_test_with_trace() |> put_parameter_id(parameters)
     {:noreply, %{state | tests: [encoded_test | state.tests]}}
   end
 
@@ -105,10 +112,39 @@ defmodule ExUnitJSON.Formatter do
     end
   end
 
+  def handle_cast(:max_failures_reached, state) do
+    {:noreply, %{state | opts: Keyword.put(state.opts, :truncated, true)}}
+  end
+
   def handle_cast({:suite_finished, times_us}, state) do
     tests = state.tests |> Enum.reverse() |> sort_tests()
     summary = build_summary(tests, times_us, state.opts)
 
+    summary =
+      cond do
+        state.opts[:truncated] -> Map.merge(summary, %{truncated: true, result: "failed"})
+        state.modules != [] -> %{summary | result: "failed"}
+        true -> summary
+      end
+
+    emit(state, tests, summary)
+
+    Store.clear()
+    {:noreply, state}
+  end
+
+  # Silently ignore ExUnit events we don't need
+  def handle_cast(_event, state), do: {:noreply, state}
+
+  @doc false
+  @spec write_empty(keyword(), non_neg_integer()) :: :ok
+  def write_empty(opts, status) do
+    summary = build_summary([], %{}, opts)
+    result = if status == 0, do: "passed", else: "failed"
+    emit(%__MODULE__{opts: opts, seed: ExUnit.configuration()[:seed]}, [], %{summary | result: result})
+  end
+
+  defp emit(state, tests, summary) do
     output =
       if Config.compact?() do
         filtered_tests = Filters.filter_tests(tests, state.opts)
@@ -118,18 +154,7 @@ defmodule ExUnitJSON.Formatter do
         JSON.encode_to_iodata!(document)
       end
 
-    write_output(output, Config.output_path())
-
-    # Drop any trace entries left by tests that were never read (bounds memory).
-    Store.clear()
-
-    {:noreply, state}
-  end
-
-  # Silently ignore ExUnit events we don't need
-  # (e.g., :test_started, :case_started, :case_finished, :sigquit)
-  def handle_cast(_event, state) do
-    {:noreply, state}
+    write_output(output, state.opts[:output])
   end
 
   # For testing: allow synchronous state retrieval
@@ -173,19 +198,31 @@ defmodule ExUnitJSON.Formatter do
   # Encodes a module failure (from setup_all) to a JSON-safe map
   @spec encode_module_failure(ExUnit.TestModule.t()) :: map()
   defp encode_module_failure(%ExUnit.TestModule{} = module) do
-    %{
-      name: inspect(module.name),
-      file: JSONEncoder.make_relative(module.file),
-      state: "failed",
-      failures: JSONEncoder.encode_failure(module.state)
-    }
+    put_parameter_id(
+      %{
+        name: inspect(module.name),
+        file: JSONEncoder.make_relative(module.file),
+        state: "failed",
+        failures: JSONEncoder.encode_failure(module.state)
+      },
+      module.parameters
+    )
   end
+
+  # As in ExUnit's tmp_dir naming, fingerprint the Erlang term so JSON
+  # conversions cannot conflate distinct variants or expose parameter values.
+  defp put_parameter_id(entry, params) when is_map(params) and map_size(params) > 0 do
+    id = params |> :erlang.term_to_binary([:deterministic]) |> :erlang.md5() |> Base.encode16()
+    Map.put(entry, :parameter_id, id)
+  end
+
+  defp put_parameter_id(entry, _), do: entry
 
   @doc false
   # Writes output to stdout or file. Handles file write errors gracefully
   # with a clear error message rather than crashing the GenServer.
   @spec write_output(iodata(), String.t() | nil) :: :ok
-  defp write_output(output, nil) do
+  def write_output(output, nil) do
     IO.write(output)
   end
 
@@ -194,7 +231,7 @@ defmodule ExUnitJSON.Formatter do
   # In umbrella projects, multiple apps write to the same file within one task run.
   # The task clears the file at the start, so any existing content is from an earlier
   # app in this run. Merge results instead of overwriting.
-  defp write_output(output, path) when is_binary(path) do
+  def write_output(output, path) when is_binary(path) do
     final_output =
       case File.read(path) do
         {:ok, existing} when byte_size(existing) > 0 ->
@@ -338,8 +375,14 @@ defmodule ExUnitJSON.Formatter do
   # Builds the complete JSON document from accumulated state.
   @spec build_document(t(), [map()], map()) :: map()
   defp build_document(state, tests, summary) do
-    # Call filter_tests once and pass result to both maybe_add_* functions
-    filtered_tests = Filters.filter_tests(tests, state.opts)
+    # The retry buffer needs every identity, including invalid tests and
+    # passing siblings of parameterized failures. The task filters the final JSON.
+    filtered_tests =
+      if state.opts[:retry] && summary.result == "failed" do
+        tests
+      else
+        Filters.filter_tests(tests, state.opts)
+      end
 
     %{
       version: 1,

@@ -192,9 +192,7 @@ defmodule Mix.Tasks.Test.Json do
 
     test_args = maybe_start_coverage(test_args, cover_enabled?)
 
-    # Buffer output to a temp file when we must post-process before final output:
-    # coverage merge, --quiet stdout hygiene, or auto-retry overlay.
-    {opts, temp_output_path} = maybe_use_temp_output(opts, cover_enabled?, retry_enabled?)
+    umbrella? = Mix.Project.umbrella?()
 
     # Check if user should use --failed (warn by default, block if configured).
     # Auto-retry supersedes the manual hint, so the TIP is suppressed when on.
@@ -206,33 +204,70 @@ defmodule Mix.Tasks.Test.Json do
     # Skipped when auto-retry is handling re-runs to avoid double-signalling.
     opts = if retry_enabled?, do: opts, else: maybe_add_hint_opt(opts, passthrough_args)
 
-    # In umbrella projects, each app runs its own ExUnit suite, each triggering
-    # suite_finished which writes to the output file. Clear the file at the start
-    # so the formatter can detect and merge results from earlier apps in this run.
-    maybe_clear_output_file(opts)
+    # Single-app runs publish only once, after Mix has applied its exit policies.
+    # Umbrella apps keep their existing shared output and aggregation behavior.
+    buffer =
+      cond do
+        not umbrella? -> temp_path("ex_unit_json")
+        opts[:output] -> nil
+        cover_enabled? or opts[:quiet] -> temp_path("ex_unit_json")
+        true -> nil
+      end
 
-    # Options passed via Application env because ExUnit formatter API
-    # doesn't support passing options directly to formatters.
-    # This is acceptable as test runs are single-instance.
-    Application.put_env(:ex_unit_json, :opts, opts)
+    maybe_clear_output_file(opts)
+    if buffer, do: clear_output_file(buffer)
+
+    formatter_opts = Keyword.put(opts, :retry, retry_enabled?)
+    formatter_opts = if buffer, do: Keyword.put(formatter_opts, :output, buffer), else: formatter_opts
+    Application.put_env(:ex_unit_json, :opts, formatter_opts)
 
     # Use --formatter flag instead of ExUnit.configure to avoid race conditions
     # with test_helper.exs and stale compilation issues. This is more robust
     # as it uses mix test's native formatter handling.
     Mix.Task.run("test", ["--formatter", "ExUnitJSON.Formatter" | test_args])
 
-    post_run(opts, cover_enabled?, retry_enabled?, temp_output_path, passthrough_args)
+    cond do
+      umbrella? ->
+        finalize_without_retry(formatter_opts, cover_enabled?, buffer)
+
+      not File.exists?(buffer) ->
+        after_mix_exit(fn status -> ExUnitJSON.Formatter.write_empty(opts, status) end)
+
+      retry_enabled? ->
+        run_retry_flow(opts, cover_enabled?, buffer, passthrough_args)
+
+      true ->
+        publish_buffer(buffer, opts)
+        if cover_enabled?, do: merge_coverage_into_file(buffer, opts)
+    end
   end
 
-  @doc false
-  # Dispatches to the retry overlay flow or the plain coverage/buffer flow.
-  @spec post_run(keyword(), boolean(), boolean(), String.t() | nil, [String.t()]) :: :ok
-  defp post_run(opts, cover_enabled?, true = _retry_enabled?, temp_output_path, passthrough_args) do
-    run_retry_flow(opts, cover_enabled?, temp_output_path, passthrough_args)
+  defp publish_buffer(buffer, opts) do
+    after_mix_exit(fn status ->
+      content = File.read!(buffer)
+      File.rm(buffer)
+
+      output =
+        cond do
+          status == 0 ->
+            content
+
+          opts[:compact] ->
+            # Only the last JSONL record contains the summary.
+            [summary | tests] = content |> String.split("\n", trim: true) |> Enum.reverse()
+            [tests |> Enum.reverse() |> Enum.map(&[&1, "\n"]), failed_summary(summary), "\n"]
+
+          true ->
+            failed_summary(content)
+        end
+
+      ExUnitJSON.Formatter.write_output(output, opts[:output])
+    end)
   end
 
-  defp post_run(opts, cover_enabled?, false = _retry_enabled?, temp_output_path, _passthrough_args) do
-    finalize_without_retry(opts, cover_enabled?, temp_output_path)
+  defp failed_summary(json) do
+    doc = :json.decode(json)
+    :json.encode(put_in(doc, ["summary", "result"], "failed"))
   end
 
   @doc false
@@ -611,24 +646,9 @@ defmodule Mix.Tasks.Test.Json do
     end
   end
 
-  @doc false
-  # Buffer output to a temp file when we must post-process before final output.
-  # Buffer when (and only when) no explicit --output was given AND any of:
-  #   1. Coverage is enabled (need to merge coverage data)
-  #   2. --quiet is used (avoid stdout pollution)
-  #   3. Auto-retry is enabled (need to read run-1 before deciding to re-run)
-  @spec maybe_use_temp_output(keyword(), boolean(), boolean()) :: {keyword(), String.t() | nil}
-  defp maybe_use_temp_output(opts, cover_enabled?, retry_enabled?) do
-    has_output? = Keyword.has_key?(opts, :output)
-    quiet? = Keyword.get(opts, :quiet, false)
-    needs_temp_buffer? = (cover_enabled? or quiet? or retry_enabled?) and not has_output?
-
-    if needs_temp_buffer? do
-      temp_path = Path.join(System.tmp_dir!(), "ex_unit_json_#{System.unique_integer([:positive])}.json")
-      {Keyword.put(opts, :output, temp_path), temp_path}
-    else
-      {opts, nil}
-    end
+  defp temp_path(prefix) do
+    unique = System.unique_integer([:positive, :monotonic])
+    Path.join(System.tmp_dir!(), "#{prefix}_#{System.pid()}_#{unique}.json")
   end
 
   @doc false
@@ -669,41 +689,53 @@ defmodule Mix.Tasks.Test.Json do
   # the failed subset in a subprocess and merge. Coverage (if enabled) is
   # collected from run 1 only and re-attached to the final document.
   @spec run_retry_flow(keyword(), boolean(), String.t() | nil, [String.t()]) :: :ok
-  defp run_retry_flow(opts, cover_enabled?, temp_output_path, passthrough_args) do
-    run1_path = temp_output_path || Keyword.get(opts, :output)
+  defp run_retry_flow(opts, cover_enabled?, buffer, passthrough_args) do
     coverage = if cover_enabled?, do: collect_coverage_with_threshold(opts)
 
-    case read_document(run1_path) do
-      {:ok, run1_doc} ->
-        if document_has_failures?(run1_doc) do
-          retry_and_finalize(run1_doc, opts, coverage, temp_output_path, passthrough_args)
-        else
-          # Green run: no second run, emit run 1 (with coverage) unchanged.
-          finalize_document(run1_doc, opts, coverage, temp_output_path)
-        end
+    case read_document(buffer) do
+      {:ok, run1} ->
+        File.rm(buffer)
+
+        {doc, healed?} =
+          if document_has_failures?(run1) and run1["summary"]["truncated"] != true do
+            retry_once(run1, passthrough_args)
+          else
+            {run1, false}
+          end
+
+        doc = doc |> filter_retry_output(opts) |> maybe_attach_coverage(coverage)
+        exit_status = ExUnit.configuration()[:exit_status]
+
+        after_mix_exit(fn status ->
+          # Only a verified retry supersedes Mix's ordinary test failure.
+          clear? = healed? and status == exit_status and not match?({_, false}, coverage)
+          doc = if status != 0 and not clear?, do: put_in(doc, ["summary", "result"], "failed"), else: doc
+          ExUnitJSON.Formatter.write_output(:json.encode(doc), opts[:output])
+          if clear?, do: exit({:shutdown, 0})
+        end)
+
+        maybe_exit_for_coverage(coverage)
 
       {:error, _} ->
-        # Run 1 produced no parseable output (e.g. tests crashed early).
-        # Fall back to the plain coverage/buffer path; never mask the failure.
-        finalize_without_retry(opts, cover_enabled?, temp_output_path)
+        publish_buffer(buffer, opts)
+        if cover_enabled?, do: merge_coverage_into_file(buffer, opts)
     end
   end
 
-  @doc false
-  @spec retry_and_finalize(map(), keyword(), term(), String.t() | nil, [String.t()]) :: :ok
-  defp retry_and_finalize(run1_doc, opts, coverage, temp_output_path, passthrough_args) do
-    case run_retry_subprocess(passthrough_args) do
-      {:ok, run2_doc} ->
-        merged = ExUnitJSON.Retry.merge(run1_doc, run2_doc)
-        finalize_retry(merged, opts, coverage, temp_output_path)
+  defp retry_once(run1, args) do
+    case run_retry_subprocess(args) do
+      {:ok, run2, status} ->
+        merged = ExUnitJSON.Retry.merge(run1, run2)
+
+        if status == 0 and merged["summary"]["result"] == "passed" do
+          {merged, true}
+        else
+          {put_in(merged, ["summary", "result"], "failed"), false}
+        end
 
       :error ->
-        IO.puts(
-          :stderr,
-          "Warning: ex_unit_json retry pass produced no parseable output; reporting first-run results."
-        )
-
-        finalize_document(run1_doc, opts, coverage, temp_output_path)
+        IO.puts(:stderr, "Warning: ex_unit_json retry pass produced no parseable output; reporting first-run results.")
+        {run1, false}
     end
   end
 
@@ -712,51 +744,35 @@ defmodule Mix.Tasks.Test.Json do
   # subprocess. ExUnit cannot run twice in one VM, so a subprocess is required.
   # `--failed` keeps the retry from recursing (retry_enabled?/2 is false when
   # --failed is present). `--all` makes run 2 report every re-run test's state.
-  @spec run_retry_subprocess([String.t()]) :: {:ok, map()} | :error
+  @spec run_retry_subprocess([String.t()]) :: {:ok, map(), non_neg_integer()} | :error
   defp run_retry_subprocess(passthrough_args) do
-    tmp2 = Path.join(System.tmp_dir!(), "ex_unit_json_retry_#{System.unique_integer([:positive])}.json")
+    tmp2 = temp_path("ex_unit_json_retry")
     args = ["test.json", "--failed", "--all", "--output", tmp2 | passthrough_args]
 
-    {_output, _exit_code} =
+    {_output, exit_code} =
       System.cmd("mix", args, cd: File.cwd!(), stderr_to_stdout: true, env: [{"MIX_ENV", "test"}])
 
     result = read_document(tmp2)
     File.rm(tmp2)
 
     case result do
-      {:ok, doc} -> {:ok, doc}
+      {:ok, doc} -> {:ok, doc, exit_code}
       {:error, _} -> :error
     end
   end
 
-  @doc false
-  # Writes a single (non-merged) document — used for the green and fallback
-  # paths. Attaches coverage when present and applies the cover threshold.
-  @spec finalize_document(map(), keyword(), term(), String.t() | nil) :: :ok
-  defp finalize_document(doc, opts, coverage, temp_output_path) do
-    doc
-    |> maybe_attach_coverage(coverage)
-    |> write_final(opts, temp_output_path)
-
-    cleanup_temp(temp_output_path)
-    maybe_exit_for_coverage(coverage)
-    :ok
+  defp filter_retry_output(doc, opts) do
+    if Keyword.get(opts, :failures_only, true) do
+      Map.update!(doc, "tests", &Enum.filter(&1, fn test -> test["state"] == "failed" end))
+    else
+      doc
+    end
   end
 
-  @doc false
-  # Writes the merged document, then decides the exit code. ExUnit's at_exit
-  # already yields a non-zero status because run 1 failed; the only override is
-  # heal-to-green (all failures flaky) with coverage passing, where we force
-  # exit 0 via System.halt/1 (bypasses at_exit, flushes stdout).
-  @spec finalize_retry(map(), keyword(), term(), String.t() | nil) :: :ok
-  defp finalize_retry(merged, opts, coverage, temp_output_path) do
-    merged
-    |> maybe_attach_coverage(coverage)
-    |> write_final(opts, temp_output_path)
-
-    cleanup_temp(temp_output_path)
-    maybe_halt_for_retry_result(merged, coverage)
-    :ok
+  # Hooks run newest first. Register for the next batch so Mix has already
+  # applied its test and compiler exit policies when we inspect the status.
+  defp after_mix_exit(callback) do
+    System.at_exit(fn _ -> System.at_exit(callback) end)
   end
 
   @doc false
@@ -765,60 +781,10 @@ defmodule Mix.Tasks.Test.Json do
   defp maybe_attach_coverage(doc, {coverage, _threshold_met?}), do: Map.put(doc, "coverage", coverage)
 
   @doc false
-  # Writes the final JSON to stdout (when buffered to temp) or to the user's
-  # explicit --output file (when no temp buffer was needed).
-  @spec write_final(map(), keyword(), String.t() | nil) :: :ok
-  defp write_final(doc, opts, nil) do
-    # sobelow_skip ["Traversal.FileModule"]
-    File.write!(Keyword.get(opts, :output), :json.encode(doc))
-  end
-
-  defp write_final(doc, _opts, _temp_output_path) do
-    IO.write(:json.encode(doc))
-  end
-
-  @doc false
-  @spec cleanup_temp(String.t() | nil) :: :ok
-  defp cleanup_temp(nil), do: :ok
-
-  defp cleanup_temp(path) do
-    File.rm(path)
-    :ok
-  end
-
-  @doc false
   # For the green/fallback path: enforce the cover threshold if one was set.
   @spec maybe_exit_for_coverage(term()) :: :ok
   defp maybe_exit_for_coverage(nil), do: :ok
   defp maybe_exit_for_coverage({coverage, threshold_met?}), do: maybe_exit_on_cover_threshold(threshold_met?, coverage)
-
-  @doc false
-  # Heal-to-green override. Coverage-below-threshold wins (report it; ExUnit's
-  # at_exit yields the non-zero status since run 1 failed). Otherwise, when the
-  # merged result is green, halt(0) to clear ExUnit's pending failure status.
-  @spec maybe_halt_for_retry_result(map(), term()) :: :ok
-  defp maybe_halt_for_retry_result(merged, coverage) do
-    if coverage_threshold_ok?(coverage) and get_in(merged, ["summary", "result"]) == "passed" do
-      System.halt(0)
-    end
-
-    :ok
-  end
-
-  @doc false
-  # Returns true when there is no threshold or it was met; emits the standard
-  # coverage error to stderr and returns false when the threshold was missed.
-  @spec coverage_threshold_ok?(term()) :: boolean()
-  defp coverage_threshold_ok?(nil), do: true
-  defp coverage_threshold_ok?({_coverage, nil}), do: true
-  defp coverage_threshold_ok?({_coverage, true}), do: true
-
-  defp coverage_threshold_ok?({coverage, false}) do
-    total = coverage["total_percentage"]
-    threshold = coverage["threshold"]
-    IO.puts(:stderr, "ERROR: Coverage #{total}% is below threshold #{threshold}%")
-    false
-  end
 
   @doc false
   # Reads and decodes a buffered JSON document. Returns {:error, _} when the

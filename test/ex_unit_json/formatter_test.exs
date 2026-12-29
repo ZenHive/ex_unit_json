@@ -487,6 +487,7 @@ defmodule ExUnitJSON.FormatterTest do
           times_us: %{async: 0, sync: 0}
         )
 
+      assert %{"failed" => 0, "invalid" => 0, "result" => "failed"} = json["summary"]
       assert Map.has_key?(json, "module_failures")
       assert length(json["module_failures"]) == 1
       assert hd(json["module_failures"])["name"] == "FailingSetup.Test"
