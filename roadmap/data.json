@@ -838,7 +838,7 @@
       "phase": 2,
       "bundle": "infrastructure",
       "milestone": "v1_0",
-      "status": "pending",
+      "status": "done",
       "title": "Deliver one coherent JSON document across umbrella, quiet, output, and --cover modes",
       "scores": {
         "d": 7,
@@ -884,9 +884,16 @@
         "test/golden_test.exs",
         "README.md"
       ],
+      "shipped_in": "b97782a1e1df42eba43da6970aadd56cc9355cca",
       "body": "Consolidated 2026-12-29 (3-model review, live-reproduced on Elixir 1.20.4 / OTP 29.1) to fix coupled output, umbrella, `--quiet`, and `--cover` defects across `Mix.Tasks.Test.Json`, `ExUnitJSON.Formatter`, and `ExUnitJSON.Coverage` in one coherent pass:\n\n1. **Umbrella output broken across modes**:\n   - Without `--output`, umbrella stdout emits two separate JSON documents; with `--quiet`, `==> app_a` prefixes corrupt JSON and green default runs drop `\"tests\": []` (`formatter.ex:255-256`).\n   - Relative `--output` paths resolve inside each child app directory and accumulate stale counts across runs (`test_json.ex:265-268`, `formatter.ex:198-205`).\n   - `--compact` concatenates separate per-app summaries and drops `module_failures` completely (`formatter.ex:113-115,227-232`).\n   - Merged umbrella tests are concatenated rather than deterministically re-sorted.\n2. **Programmatic mode stale-file contamination**: documented programmatic `ExUnit.configure(formatters: [ExUnitJSON.Formatter])` merges prior output files on disk so a second green run reports `\"failed\"`.\n3. **Temp-file collisions & silent write failures**: `System.unique_integer([:positive])` is only unique per VM (reproduced: 24 runs produced only 14 distinct paths, one colliding 6 times — parallel runs can corrupt or delete each other's output, plus predictable `/tmp` names). Explicit `--output` write errors currently print to stderr and exit 0.\n4. **`--quiet` mutates `capture_log` test outcomes**: `formatter.ex:71-76` resets global `Logger` level to `:debug`, turning a passing `capture_log` test under `level: :warning` red (and diverging from `mix test` and retry runs).\n5. **CLI option/manifest & test hygiene**: `extract_json_opts` (`test_json.ex:346-379`) swallows a following flag as the value for `--output`/`--filter-out`/`--cover-threshold`; `failures_file/0` ignores `MIX_BUILD_PATH` (`test_json.ex:505-510`); empty `.mix_test_failures` emits `\"0 test(s) failed previously\"`; `test/mix/tasks/test_json_test.exs:1329-1401` tests duplicated copies of private production functions instead of real code; `Mix.Tasks.Test.Json` has redundant finalization branches and dead helpers (`return_ok/0`, unused `Config` predicates, no-op `Formatter.terminate/2`).\n6. **`--cover` accuracy, regex `ignore_modules`, and threshold enforcement**:\n   - `Coverage.collect/1` (`coverage.ex:101`) uses `mod in ignore_modules`, silently ignoring Mix `%Regex{}` patterns (Mix's `Mix.Tasks.Cover.ignored_any?/2` matches regexes against `inspect(mod)`).\n   - Hardcoded `--exclude coverage_unit` (`test_json.ex:430`) leaks to all consumer projects; move it to this repo's own `mix ci` / test invocation only.\n   - `--cover-threshold` is bypassed on unwritable `--output` (exits 0 despite breach), instrumentation errors only warn on stderr, and 0 measured lines evaluates to `100.0%` (`coverage.ex:120`) while dropping modules whose `:cover.analyse/3` errored.\n   - Umbrella `--cover` crashes (`Mix.Project.compile_path/0` raises `RuntimeError`, and `project_module?/1` checks root `lib/` without a trailing slash boundary) — either aggregate child app coverage cleanly or reject unsupported umbrella `--cover` explicitly with a non-zero exit before running tests.\n\nBlast radius: CLI output delivery, umbrella support, formatter lifecycle, and coverage gating. Depends on Task 35 to avoid conflicting edits in `test_json.ex`/`formatter.ex`.\n\nBefore starting, inspect `.agents/skills/`, `.claude/skills/`, and global skills, load and apply all matching skills (`code-style`, `elixir-idioms`, `testing`, `ex-unit-json`), and report which skills were applied.\n",
       "created_at": "2026-08-21",
+      "done_at": "2026-12-29",
       "scored_at": "2026-12-29",
+      "implemented": "Unified single-buffer output and finalization in Mix.Tasks.Test.Json with per-run 0700 temp directories, coherent single-document umbrella stdout/relative --output/--compact with module_failures and deterministic parameter_id sorting, programmatic stale-file isolation, non-zero exit on --output write failure, console-only :none silencing under --quiet without mutating capture_log, MIX_BUILD_PATH manifest lookup and safe CLI option parsing, regex ignore_modules, exact --cover-threshold gating with unmeasured_modules tracking, explicit umbrella --cover rejection, and explicit --exclude coverage_unit in mix ci and CI.",
+      "delivered_by": "claude",
+      "verified": true,
+      "verified_by": "codex",
+      "verification_ref": "herdr-review:rev-t32",
       "cross_repo": []
     },
     {
