@@ -4,7 +4,11 @@ defmodule ExUnitJSON.JSONEncoder do
 
   This module handles the conversion of ExUnit structs (tests, failures,
   stacktraces) into plain maps that can be serialized to JSON using
-  Elixir's built-in `:json` module.
+  Elixir's built-in `JSON` module.
+
+  Encoding is total: any term ExUnit can hand over (struct tags, improper lists,
+  arbitrary map keys, invalid UTF-8) yields a map that `JSON.encode!/1` accepts.
+  Absent values are `nil` and serialize as `null`.
   """
 
   # Truncation limits for large values in assertion errors
@@ -13,6 +17,9 @@ defmodule ExUnitJSON.JSONEncoder do
   @expr_char_limit 200
   @collection_item_limit 50
   @printable_limit 500
+
+  # Placeholder ExUnit stores in fields that carry no value (e.g. after flunk/1)
+  @no_value :ex_unit_no_meaningful_value
 
   # Internal ExUnit tag keys to filter out (moved to top-level or metadata)
   @internal_tag_keys [
@@ -24,7 +31,8 @@ defmodule ExUnitJSON.JSONEncoder do
     :async,
     :module,
     :test,
-    :test_type
+    :test_type,
+    :test_group
   ]
 
   @typedoc "An ExUnit test struct"
@@ -168,7 +176,7 @@ defmodule ExUnitJSON.JSONEncoder do
 
   @doc false
   # Checks if a tag entry should be filtered out
-  defp internal_tag?({_key, :ex_unit_no_meaningful_value}), do: true
+  defp internal_tag?({_key, @no_value}), do: true
   defp internal_tag?({key, _value}) when key in @internal_tag_keys, do: true
 
   defp internal_tag?({key, _value}) when is_atom(key) do
@@ -180,19 +188,40 @@ defmodule ExUnitJSON.JSONEncoder do
   @doc false
   # Converts a tag key-value pair to JSON-safe format
   defp encode_tag_entry({key, value}) do
-    {to_string(key), encode_tag_value(value)}
+    {stringify(key), encode_tag_value(value)}
   end
 
   @doc false
   # Converts tag values to JSON-serializable format
-  # NOTE: is_boolean must come before is_atom since true/false are atoms
-  defp encode_tag_value(value) when is_boolean(value), do: value
-  defp encode_tag_value(value) when is_atom(value), do: to_string(value)
-  defp encode_tag_value(value) when is_binary(value), do: value
-  defp encode_tag_value(value) when is_number(value), do: value
-  defp encode_tag_value(value) when is_list(value), do: Enum.map(value, &encode_tag_value/1)
-  defp encode_tag_value(value) when is_map(value), do: Map.new(value, &encode_tag_entry/1)
-  defp encode_tag_value(value), do: inspect(value)
+  # NOTE: nil and booleans must come before stringify/1 since they are atoms
+  defp encode_tag_value(value) when is_nil(value) or is_boolean(value) or is_number(value), do: value
+
+  defp encode_tag_value(value) when is_list(value) do
+    if List.improper?(value), do: stringify(value), else: Enum.map(value, &encode_tag_value/1)
+  end
+
+  defp encode_tag_value(value) when is_map(value) and not is_struct(value) do
+    Map.new(value, &encode_tag_entry/1)
+  end
+
+  defp encode_tag_value(value), do: stringify(value)
+
+  @doc false
+  # Converts any term to a valid UTF-8 string
+  @spec stringify(term()) :: String.t()
+  defp stringify(value) when is_binary(value), do: String.replace_invalid(value)
+  defp stringify(value) when is_atom(value), do: Atom.to_string(value)
+  defp stringify(value), do: safe_inspect(value)
+
+  @doc false
+  # Custom Inspect implementations may return arbitrary bytes, throw or exit
+  # (inspect/2 only guards against raises). `structs: false` bypasses them.
+  @spec safe_inspect(term(), keyword()) :: String.t()
+  defp safe_inspect(value, opts \\ []) do
+    value |> inspect(opts) |> String.replace_invalid()
+  catch
+    _kind, _reason -> inspect(value, Keyword.put(opts, :structs, false))
+  end
 
   @doc """
   Encodes failure details from a failed test.
@@ -224,22 +253,25 @@ defmodule ExUnitJSON.JSONEncoder do
   defp encode_failure_kind(:error, _error), do: "error"
   defp encode_failure_kind(:exit, _error), do: "exit"
   defp encode_failure_kind(:throw, _error), do: "throw"
-  defp encode_failure_kind(kind, _error), do: inspect(kind)
+  defp encode_failure_kind(kind, _error), do: safe_inspect(kind)
 
   @doc false
-  # Safely extracts error message
+  # Safely extracts error message. message/1 callbacks may throw or exit, e.g.
+  # when they inspect a value whose Inspect implementation does.
   defp format_error_message(error) when is_exception(error) do
-    Exception.message(error)
+    error |> Exception.message() |> String.replace_invalid()
+  catch
+    _kind, _reason -> safe_inspect(error)
   end
 
-  defp format_error_message(error), do: inspect(error)
+  defp format_error_message(error), do: safe_inspect(error)
 
   @doc false
   # Adds assertion details for ExUnit.AssertionError
   defp maybe_add_assertion(base, %ExUnit.AssertionError{} = error) do
     assertion = %{
-      left: truncate_and_inspect(error.left),
-      right: truncate_and_inspect(error.right),
+      left: encode_operand(error.left),
+      right: encode_operand(error.right),
       expr: format_expr(error.expr)
     }
 
@@ -249,11 +281,17 @@ defmodule ExUnitJSON.JSONEncoder do
   defp maybe_add_assertion(base, _error), do: base
 
   @doc false
+  # Inspects an assertion operand. Absent operands become nil (JSON null), which
+  # keeps them distinct from an actual nil operand ("nil").
+  defp encode_operand(@no_value), do: nil
+  defp encode_operand(value), do: truncate_and_inspect(value)
+
+  @doc false
   # Formats assertion expression to string with truncation
-  defp format_expr(nil), do: nil
+  defp format_expr(expr) when expr in [nil, @no_value], do: nil
 
   defp format_expr(expr) do
-    str = Macro.to_string(expr)
+    str = expr_to_string(expr)
 
     if String.length(str) > @expr_char_limit do
       String.slice(str, 0, @expr_char_limit) <> "..."
@@ -263,13 +301,18 @@ defmodule ExUnitJSON.JSONEncoder do
   end
 
   @doc false
+  # Libraries can raise AssertionError with an expr that is not valid AST,
+  # which Macro.to_string/1 rejects by raising.
+  defp expr_to_string(expr) do
+    expr |> Macro.to_string() |> String.replace_invalid()
+  catch
+    _kind, _reason -> safe_inspect(expr)
+  end
+
+  @doc false
   # Inspects value with truncation limits for JSON safety
   defp truncate_and_inspect(value) do
-    inspected =
-      inspect(value,
-        limit: @collection_item_limit,
-        printable_limit: @printable_limit
-      )
+    inspected = safe_inspect(value, limit: @collection_item_limit, printable_limit: @printable_limit)
 
     if String.length(inspected) > @value_char_limit do
       String.slice(inspected, 0, @value_char_limit) <> "..."
@@ -294,8 +337,8 @@ defmodule ExUnitJSON.JSONEncoder do
   # Encodes a single stacktrace frame
   defp encode_stacktrace_frame({module, function, arity, location}) do
     %{
-      module: inspect(module),
-      function: to_string(function),
+      module: if(module != nil, do: safe_inspect(module)),
+      function: if(function != nil, do: stringify(function)),
       arity: normalize_arity(arity),
       file: get_location_file(location),
       line: get_location_line(location),
@@ -310,27 +353,29 @@ defmodule ExUnitJSON.JSONEncoder do
   @doc false
   # Normalizes arity (can be integer or list of args)
   defp normalize_arity(arity) when is_integer(arity), do: arity
-  defp normalize_arity(args) when is_list(args), do: length(args)
+  defp normalize_arity(args) when is_list(args), do: if(!List.improper?(args), do: length(args))
   defp normalize_arity(_), do: nil
 
   @doc false
   # Extracts file from stacktrace location and makes it relative
-  defp get_location_file(location) when is_list(location) do
-    case Keyword.get(location, :file) do
-      nil -> nil
-      file -> make_relative(to_string(file))
-    end
-  end
-
-  defp get_location_file(_), do: nil
+  defp get_location_file(location), do: location |> get_location(:file) |> make_relative()
 
   @doc false
   # Extracts line from stacktrace location
-  defp get_location_line(location) when is_list(location) do
-    Keyword.get(location, :line)
+  defp get_location_line(location) do
+    case get_location(location, :line) do
+      line when is_integer(line) -> line
+      _ -> nil
+    end
   end
 
-  defp get_location_line(_), do: nil
+  @doc false
+  # Reads a location entry, tolerating locations that are not proper lists
+  defp get_location(location, key) when is_list(location) do
+    if !List.improper?(location), do: Keyword.get(location, key)
+  end
+
+  defp get_location(_, _key), do: nil
 
   @doc false
   # Gets application name for a module
@@ -346,19 +391,21 @@ defmodule ExUnitJSON.JSONEncoder do
   @doc false
   # Makes file paths relative to the current working directory.
   # Reduces JSON output size and improves readability for AI agents.
-  defp make_relative(nil), do: nil
+  @spec make_relative(term()) :: String.t() | nil
+  def make_relative(nil), do: nil
 
-  defp make_relative(path) when is_binary(path) do
-    cwd = File.cwd!()
-
-    if String.starts_with?(path, cwd) do
-      path
-      |> String.trim_leading(cwd)
-      |> String.trim_leading("/")
-    else
-      path
-    end
+  def make_relative(path) do
+    path
+    |> path_to_string()
+    |> Path.relative_to_cwd()
+    |> String.replace_invalid()
   end
 
-  defp make_relative(path), do: to_string(path)
+  @doc false
+  # Erlang stacktraces carry charlist paths; hand-built ones can hold any term
+  defp path_to_string(path) do
+    IO.chardata_to_string(path)
+  rescue
+    _ -> safe_inspect(path)
+  end
 end

@@ -110,9 +110,11 @@ defmodule ExUnitJSON.ErrorGroups do
 
   """
   @spec truncate_pattern(String.t()) :: String.t()
-  def truncate_pattern(pattern) when byte_size(pattern) > @pattern_max_length do
-    String.slice(pattern, 0, @pattern_max_length) <> "..."
+  def truncate_pattern(pattern) do
+    if String.length(pattern) > @pattern_max_length do
+      String.slice(pattern, 0, @pattern_max_length) <> "..."
+    else
+      pattern
+    end
   end
-
-  def truncate_pattern(pattern), do: pattern
 end

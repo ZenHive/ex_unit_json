@@ -113,5 +113,10 @@ defmodule ExUnitJSON.ErrorGroupsTest do
 
       assert ErrorGroups.truncate_pattern(pattern) == pattern
     end
+
+    test "counts characters, not bytes" do
+      assert ErrorGroups.truncate_pattern(String.duplicate("é", 200)) == String.duplicate("é", 200)
+      assert ErrorGroups.truncate_pattern(String.duplicate("é", 201)) == String.duplicate("é", 200) <> "..."
+    end
   end
 end

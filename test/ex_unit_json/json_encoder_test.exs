@@ -48,6 +48,7 @@ defmodule ExUnitJSON.JSONEncoderTest do
         async: false,
         describe: "some describe",
         describe_line: 5,
+        test_group: nil,
         custom_tag: "keep me"
       }
 
@@ -111,6 +112,39 @@ defmodule ExUnitJSON.JSONEncoderTest do
       result = JSONEncoder.encode_tags(tags)
 
       assert result["process"] == inspect(pid)
+    end
+
+    test "keeps nil values as JSON null" do
+      assert encode_and_decode(JSONEncoder.encode_tags(%{owner: nil})) == %{"owner" => nil}
+    end
+
+    test "inspects struct values, including nested ones" do
+      tags = %{day: ~D[2024-01-01], uri: URI.parse("http://x"), range: 1..3, nested: %{days: [~D[2024-01-02]]}}
+
+      assert encode_and_decode(JSONEncoder.encode_tags(tags)) == %{
+               "day" => "~D[2024-01-01]",
+               "uri" => inspect(URI.parse("http://x")),
+               "range" => "1..3",
+               "nested" => %{"days" => ["~D[2024-01-02]"]}
+             }
+    end
+
+    test "inspects complex keys in nested maps" do
+      tags = %{matrix: %{{1, 2} => :a, [1 | 2] => :b, %{k: 1} => :c, 7 => :d}}
+
+      assert encode_and_decode(JSONEncoder.encode_tags(tags)) == %{
+               "matrix" => %{"{1, 2}" => "a", "[1 | 2]" => "b", "%{k: 1}" => "c", "7" => "d"}
+             }
+    end
+
+    test "inspects improper lists" do
+      assert encode_and_decode(JSONEncoder.encode_tags(%{pair: [1, 2 | 3]})) == %{"pair" => "[1, 2 | 3]"}
+    end
+
+    test "replaces invalid UTF-8 in keys and values" do
+      tags = %{<<"k", 255>> => <<"v", 255>>, list: [<<255>>]}
+
+      assert encode_and_decode(JSONEncoder.encode_tags(tags)) == %{"k\uFFFD" => "v\uFFFD", "list" => ["\uFFFD"]}
     end
 
     test "returns empty map for non-map input" do
@@ -376,6 +410,94 @@ defmodule ExUnitJSON.JSONEncoderTest do
       assert failure.assertion.expr == nil
     end
 
+    test "nullifies sentinel fields after flunk/1" do
+      error =
+        try do
+          flunk("nope")
+        rescue
+          e in ExUnit.AssertionError -> e
+        end
+
+      [failure] = encode_and_decode(JSONEncoder.encode_failure({:failed, [{:error, error, []}]}))
+
+      assert failure["message"] =~ "nope"
+      assert failure["assertion"] == %{"left" => nil, "right" => nil, "expr" => nil}
+    end
+
+    test "renders an actual nil operand as \"nil\", distinct from an absent one" do
+      x = Process.get(:unset_key, 1)
+
+      error =
+        try do
+          assert x == nil
+        rescue
+          e in ExUnit.AssertionError -> e
+        end
+
+      [failure] = encode_and_decode(JSONEncoder.encode_failure({:failed, [{:error, error, []}]}))
+
+      assert failure["assertion"] == %{"left" => "1", "right" => "nil", "expr" => "assert x == nil"}
+    end
+
+    # Runs in a plain `elixir` subprocess: Inspect is consolidated under Mix, so an
+    # implementation defined here would be ignored and the test would prove nothing.
+    test "survives custom Inspect implementations that throw or exit" do
+      script = """
+      defmodule Hostile do
+        defstruct [:how]
+
+        defimpl Inspect do
+          def inspect(%{how: :throw}, _opts), do: throw(:boom)
+          def inspect(%{how: :exit}, _opts), do: exit(:boom)
+        end
+      end
+
+      results =
+        for how <- [:throw, :exit] do
+          value = struct!(Hostile, how: how)
+          error = %ExUnit.AssertionError{message: "m", left: value, right: 1, expr: value}
+          failures = [{:error, error, []}, {:exit, value, []}]
+
+          ^how = try do inspect(value) catch kind, :boom -> kind end
+
+          %{
+            tags: ExUnitJSON.JSONEncoder.encode_tags(%{value: value}),
+            failures: ExUnitJSON.JSONEncoder.encode_failure({:failed, failures})
+          }
+        end
+
+      IO.write(JSON.encode!(results))
+      """
+
+      ebin = Application.app_dir(:ex_unit_json, "ebin")
+      assert {output, 0} = System.cmd("elixir", ["-pa", ebin, "-e", script])
+
+      for {result, how} <- Enum.zip(JSON.decode!(output), ["throw", "exit"]) do
+        assert result["tags"]["value"] =~ "how: :#{how}"
+
+        assert [%{"assertion" => assertion, "message" => message}, %{"message" => exit_message}] = result["failures"]
+        assert assertion["left"] =~ "how: :#{how}"
+        assert assertion["expr"] =~ "how: :#{how}"
+        assert message =~ "how: :#{how}"
+        assert exit_message =~ "how: :#{how}"
+      end
+    end
+
+    test "falls back to inspect when expr is not valid AST" do
+      expr = {:call, [], [[1 | 2]]}
+      error = %ExUnit.AssertionError{message: "m", expr: expr}
+      [failure] = encode_and_decode(JSONEncoder.encode_failure({:failed, [{:error, error, []}]}))
+
+      assert failure["assertion"]["expr"] == inspect(expr)
+    end
+
+    test "replaces invalid UTF-8 in failure messages" do
+      error = %RuntimeError{message: <<"bad ", 255, " byte">>}
+      [failure] = encode_and_decode(JSONEncoder.encode_failure({:failed, [{:error, error, []}]}))
+
+      assert failure["message"] == "bad \uFFFD byte"
+    end
+
     test "truncates very long expression" do
       # Create an expression longer than 200 chars (@expr_char_limit)
       # Build a long expression via nested function calls
@@ -429,7 +551,7 @@ defmodule ExUnitJSON.JSONEncoderTest do
       [failure] = JSONEncoder.encode_failure(state)
 
       # Value should be truncated with "..." appended
-      assert String.length(failure.assertion.left) <= 10_003
+      assert String.length(failure.assertion.left) == 503
       assert String.ends_with?(failure.assertion.left, "...")
     end
 
@@ -536,6 +658,42 @@ defmodule ExUnitJSON.JSONEncoderTest do
       assert Enum.at(frames, 2).module == "ModuleC"
     end
 
+    test "serializes absent frame fields as JSON null" do
+      [frame] = encode_and_decode(JSONEncoder.encode_stacktrace([{MyModule, :my_function, 2, []}]))
+
+      assert %{"app" => nil, "file" => nil, "line" => nil} = frame
+    end
+
+    test "serializes nil module and function as JSON null" do
+      [frame] = encode_and_decode(JSONEncoder.encode_stacktrace([{nil, nil, nil, []}]))
+
+      assert frame == %{
+               "module" => nil,
+               "function" => nil,
+               "arity" => nil,
+               "file" => nil,
+               "line" => nil,
+               "app" => nil
+             }
+    end
+
+    test "survives improper lists as args or location" do
+      stacktrace = [{MyModule, :f, [1 | 2], []}, {MyModule, :f, 2, [1 | 2]}, {MyModule, :f, 2, [{:line, 3} | 4]}]
+      [args, location, partial] = encode_and_decode(JSONEncoder.encode_stacktrace(stacktrace))
+
+      assert %{"module" => "MyModule", "function" => "f", "arity" => nil} = args
+      assert %{"arity" => 2, "file" => nil, "line" => nil} = location
+      assert %{"arity" => 2, "file" => nil, "line" => nil} = partial
+    end
+
+    test "survives a file that is not a path" do
+      stacktrace = [{MyModule, :my_function, 2, [file: {:not, :a_path}, line: :none]}]
+      [frame] = encode_and_decode(JSONEncoder.encode_stacktrace(stacktrace))
+
+      assert frame["file"] == "{:not, :a_path}"
+      assert frame["line"] == nil
+    end
+
     test "returns empty list for non-list input" do
       assert JSONEncoder.encode_stacktrace(nil) == []
       assert JSONEncoder.encode_stacktrace("invalid") == []
@@ -620,6 +778,21 @@ defmodule ExUnitJSON.JSONEncoderTest do
       assert frame["module"] == "MyModule"
     end
   end
+
+  describe "make_relative/1" do
+    test "strips the working directory" do
+      assert JSONEncoder.make_relative(Path.join(File.cwd!(), "test/a_test.exs")) == "test/a_test.exs"
+    end
+
+    test "keeps sibling directories sharing the cwd prefix intact" do
+      sibling = File.cwd!() <> "_other/test/a_test.exs"
+
+      assert JSONEncoder.make_relative(sibling) == sibling
+    end
+  end
+
+  # Round-trips through the real JSON encoder, as the formatter does
+  defp encode_and_decode(term), do: term |> JSON.encode!() |> JSON.decode!()
 
   # Helper to build ExUnit.Test structs for testing
   defp build_test(opts \\ []) do

@@ -115,7 +115,7 @@ defmodule ExUnitJSON.Formatter do
         CompactOutput.build_compact_output(filtered_tests, summary, state.opts)
       else
         document = build_document(state, tests, summary)
-        :json.encode(document)
+        JSON.encode_to_iodata!(document)
       end
 
     write_output(output, Config.output_path())
@@ -175,7 +175,7 @@ defmodule ExUnitJSON.Formatter do
   defp encode_module_failure(%ExUnit.TestModule{} = module) do
     %{
       name: inspect(module.name),
-      file: module.file,
+      file: JSONEncoder.make_relative(module.file),
       state: "failed",
       failures: JSONEncoder.encode_failure(module.state)
     }
@@ -227,9 +227,9 @@ defmodule ExUnitJSON.Formatter do
     if Config.compact?() do
       [existing, output]
     else
-      existing_doc = :json.decode(existing)
-      new_doc = :json.decode(IO.iodata_to_binary(output))
-      :json.encode(merge_documents(existing_doc, new_doc))
+      existing_doc = JSON.decode!(existing)
+      new_doc = output |> IO.iodata_to_binary() |> JSON.decode!()
+      JSON.encode_to_iodata!(merge_documents(existing_doc, new_doc))
     end
   end
 

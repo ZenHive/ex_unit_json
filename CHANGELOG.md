@@ -4,6 +4,26 @@ Completed roadmap tasks. For upcoming work, see [ROADMAP.md](ROADMAP.md).
 
 ---
 
+## [Unreleased]
+
+### Changed
+
+Value fixes to settle schema v1 before 1.0. Keys are unchanged; consumers that matched on the old values need to adjust.
+
+- Absent values are now JSON `null` instead of the string `"nil"`: stacktrace `module`/`function`/`arity`/`file`/`line`/`app`, assertion `expr`, trace `registered`, `seed`, and test `file`/`line`.
+- Assertion `left`/`right`/`expr` are `null` when ExUnit has no value for them, e.g. after `flunk/1` (previously `":ex_unit_no_meaningful_value"`). An operand that is actually `nil` is still rendered as `"nil"`, so the two stay distinguishable.
+- `nil` tag values are `null` instead of `""`.
+- The Elixir 1.20 internal tag `:test_group` no longer appears in `tags`.
+- `module_failures[].file` is relative to the working directory, like every other `file` field.
+
+### Bug Fixes
+
+- The formatter no longer crashes, losing all output, on struct-valued tags (`@tag day: ~D[2024-01-01]`), improper lists, map keys that are not strings, atoms or numbers, or invalid UTF-8 in tags and failure messages. Structs, improper lists and complex keys are rendered with `inspect/1`; invalid bytes become `U+FFFD`. Values whose `Inspect` implementation throws or exits, and malformed stacktrace frames, no longer crash it either.
+- Files in a sibling directory sharing the working directory's prefix (`/app_other/test.exs` with cwd `/app`) keep their absolute path instead of being cut to `_other/test.exs`.
+- `--group-by-error` measures pattern length in characters, not bytes, so short multi-byte messages no longer get a trailing `...`.
+
+---
+
 ## [0.6.1] (2026-08-22)
 
 ### Changed

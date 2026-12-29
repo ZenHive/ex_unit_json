@@ -492,6 +492,32 @@ defmodule ExUnitJSON.FormatterTest do
       assert hd(json["module_failures"])["name"] == "FailingSetup.Test"
     end
 
+    test "normalizes module_failures file relative to cwd" do
+      files = [Path.join(File.cwd!(), "test/a_test.exs"), File.cwd!() <> "_other/a_test.exs"]
+
+      json =
+        run_formatter(fn pid ->
+          for file <- files do
+            module = %{build_module(state: {:failed, [{:error, %RuntimeError{}, []}]}) | file: file}
+            GenServer.cast(pid, {:module_finished, module})
+          end
+        end)
+
+      assert Enum.map(json["module_failures"], & &1["file"]) == ["test/a_test.exs", List.last(files)]
+    end
+
+    test "survives tags and messages that are not JSON-safe" do
+      test = build_test(name: :t1, state: {:failed, [{:error, %RuntimeError{message: <<"bad ", 255>>}, []}]})
+      tags = Map.merge(test.tags, %{day: ~D[2024-01-01], pair: [1 | 2], map: %{{1, 2} => <<255>>}, test_group: nil})
+
+      json = run_formatter(fn pid -> GenServer.cast(pid, {:test_finished, %{test | tags: tags}}) end)
+
+      # No :suite_started event was sent, so the seed is absent
+      assert json["seed"] == :null
+      assert [%{"tags" => encoded_tags, "failures" => [%{"message" => "bad \uFFFD"}]}] = json["tests"]
+      assert encoded_tags == %{"day" => "~D[2024-01-01]", "pair" => "[1 | 2]", "map" => %{"{1, 2}" => "\uFFFD"}}
+    end
+
     test "includes hint in output when hint opt is present" do
       json =
         run_formatter(

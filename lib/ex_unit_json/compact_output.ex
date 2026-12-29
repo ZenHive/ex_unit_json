@@ -39,11 +39,8 @@ defmodule ExUnitJSON.CompactOutput do
 
   """
   @spec build_compact_output([encoded_test()] | nil, summary(), keyword()) :: iodata()
-  def build_compact_output(nil, summary, _opts) do
-    # summary_only mode - just output summary
-    summary_line = IO.iodata_to_binary(:json.encode(%{summary: summary}))
-    summary_line <> "\n"
-  end
+  # nil means summary_only mode - no test lines, just the summary
+  def build_compact_output(nil, summary, opts), do: build_compact_output([], summary, opts)
 
   def build_compact_output(tests, summary, opts) do
     patterns = Keyword.get(opts, :filter_out, [])
@@ -53,7 +50,7 @@ defmodule ExUnitJSON.CompactOutput do
       |> Filters.apply_filter_out(patterns)
       |> Enum.map(&encode_compact_test/1)
 
-    summary_line = IO.iodata_to_binary(:json.encode(%{summary: summary}))
+    summary_line = JSON.encode!(%{summary: summary})
 
     # Join with newlines, add trailing newline
     Enum.join(test_lines ++ [summary_line], "\n") <> "\n"
@@ -102,7 +99,7 @@ defmodule ExUnitJSON.CompactOutput do
         compact
       end
 
-    IO.iodata_to_binary(:json.encode(compact))
+    JSON.encode!(compact)
   end
 
   @doc false
