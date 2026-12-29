@@ -58,7 +58,7 @@
   "milestones": {
     "v1_0": {
       "name": "1.0 — stable JSON contract",
-      "description": "Tests whether the output schema is stable and self-describing enough that AI agents and CI can depend on it directly — a machine-readable artifact plus a conformance test, rather than prose a consumer has to re-read and a set of undocumented keys they have to discover from real output.",
+      "description": "Tests whether AI agents and CI can act on mix test.json output alone: its verdict and exit code agree with mix test (except intentional flaky healing), every invocation yields one valid document across single-app and umbrella projects, and a shipped machine-readable schema describes every emitted key.",
       "order": 1,
       "status": "active",
       "target_version": "1.0.0"
@@ -417,7 +417,7 @@
       "id": 20,
       "phase": 2,
       "bundle": "output_fields",
-      "status": "pending",
+      "status": "superseded",
       "title": "Per-test failure_message convenience field",
       "scores": {
         "d": 2,
@@ -448,7 +448,7 @@
       "id": 21,
       "phase": 2,
       "bundle": "output_fields",
-      "status": "pending",
+      "status": "superseded",
       "title": "--filter-in 'pattern'",
       "scores": {
         "d": 2,
@@ -468,7 +468,7 @@
       "id": 22,
       "phase": 2,
       "bundle": "output_fields",
-      "status": "pending",
+      "status": "superseded",
       "title": "--min-duration MS filter",
       "scores": {
         "d": 2,
@@ -552,31 +552,39 @@
       "phase": 2,
       "bundle": "error_grouping",
       "status": "pending",
-      "title": "Error type classification",
+      "title": "Expose exception module name in structured failures",
       "scores": {
-        "d": 5,
+        "d": 3,
         "b": 6,
-        "u": 6
+        "u": 4
       },
-      "eff": 1.2,
-      "dep_layer": 0,
+      "eff": 1.67,
+      "dep_layer": 1,
       "unlocks": 0,
       "markers": [],
-      "depends_on": [],
-      "acceptance_criteria": [
-        "Each failure tagged with error_type (assertion/crash/timeout/protocol_error)",
-        "error_category extracted from message patterns where derivable",
-        "Schema version bumped with a CHANGELOG note"
+      "depends_on": [
+        36
       ],
-      "body": "Automatic categorization of failure types (error_type: assertion/crash/timeout/protocol_error; error_category extracted from message patterns) so AI can identify patterns without parsing messages. Schema change.",
-      "scored_at": "2026-05-31",
+      "assignee": "claude",
+      "acceptance_criteria": [
+        "Failures raised from an Elixir exception include an additive `exception` string field with the exception module name (e.g. \"RuntimeError\", \"MatchError\")",
+        "Non-exception failures (raw exits, throws, non-struct errors) omit `exception` or emit null consistently per schema v1",
+        "No heuristic text-pattern classification is introduced and root `version` stays 1",
+        "The shipped schema artifact, conformance tests, and CHANGELOG reflect the additive field"
+      ],
+      "out_of_scope": [
+        "Heuristic error_type / error_category classification from error message prose",
+        "Bumping schema version to v2"
+      ],
+      "body": "Expose the mechanical exception module name (`inspect(error.__struct__)`) as an additive `exception` field on structured failure objects whenever the failure reason is an Elixir exception.\n\nRefined 2026-12-29 (3-model review): the original task proposed regex/pattern heuristics (`error_type`/`error_category`) and a schema v2 bump. Heuristic text categorization duplicates AI judgment and breaks the additive v1 rule, whereas the exception struct module is an exact runtime fact that `jq` cannot reliably extract from `message` alone.\n\nBefore starting, inspect `.agents/skills/`, `.claude/skills/`, and global skills, load and apply all matching skills (`code-style`, `elixir-idioms`, `testing`, `ex-unit-json`), and report which skills were applied.\n",
+      "scored_at": "2026-12-29",
       "cross_repo": []
     },
     {
       "id": 24,
       "phase": 2,
       "bundle": "error_grouping",
-      "status": "pending",
+      "status": "superseded",
       "title": "--group-by TAG option",
       "scores": {
         "d": 6,
@@ -647,19 +655,29 @@
       "phase": 2,
       "bundle": "future",
       "status": "pending",
-      "title": "--list flag for test discovery",
+      "title": "Support test discovery via --dry-run / --list",
       "scores": {
         "d": 3,
         "b": 5,
-        "u": 5
+        "u": 4
       },
-      "eff": 1.67,
+      "eff": 1.5,
       "dep_layer": 0,
       "unlocks": 0,
       "markers": [],
       "depends_on": [],
-      "body": "--list flag for test discovery without running the suite. Score estimated during migration (not scored in source).",
-      "scored_at": "2026-05-31",
+      "assignee": "claude",
+      "acceptance_criteria": [
+        "Running test discovery (--dry-run or --list) emits discovered tests instead of reporting total: 0, result: \"passed\"",
+        "Discovery output clearly distinguishes discovered-only tests from executed passing tests",
+        "Behavior on Elixir 1.18+ (where --dry-run availability or callback semantics may differ) is verified and documented",
+        "Focused subprocess tests verify discovery output and exit status"
+      ],
+      "out_of_scope": [
+        "Changing execution behavior of normal test runs"
+      ],
+      "body": "Reproduced 2026-12-29 on Elixir 1.20.4: passing `mix test.json --dry-run --all` against a suite with 5 tests currently emits `total: 0, result: \"passed\"` with exit 0 because ExUnit dry-run does not fire normal `:test_finished` execution events.\n\nSupport structured test discovery (aligning with Mix/ExUnit's `--dry-run` or adding `--list`) while explicitly distinguishing discovery results from executed test passes so consumers never confuse a dry-run with a green test run. Premise unverified on Elixir 1.18 floor — confirm `--dry-run` behavior on Elixir 1.18 before finalizing the CLI surface.\n\nBefore starting, inspect `.agents/skills/`, `.claude/skills/`, and global skills, load and apply all matching skills (`code-style`, `elixir-idioms`, `testing`, `ex-unit-json`), and report which skills were applied.\n",
+      "scored_at": "2026-12-29",
       "cross_repo": []
     },
     {
@@ -669,24 +687,35 @@
       "status": "pending",
       "title": "Captured logs inclusion (--include-logs)",
       "scores": {
-        "d": 4,
+        "d": 3,
         "b": 5,
-        "u": 5
+        "u": 4
       },
-      "eff": 1.25,
+      "eff": 1.5,
       "dep_layer": 0,
       "unlocks": 0,
       "markers": [],
       "depends_on": [],
-      "body": "Optional --include-logs to embed captured logs in output. Score estimated during migration (not scored in source).",
-      "scored_at": "2026-05-31",
+      "assignee": "claude",
+      "acceptance_criteria": [
+        "Opting into --include-logs attaches captured test logs from `%ExUnit.Test{}.logs` to encoded test objects (or failing tests as documented) with bounded truncation",
+        "Without --include-logs, output is byte-identical to today and omits captured logs",
+        "Empty or nil logs are handled consistently per schema v1 without invalid JSON or unbounded payloads",
+        "Schema artifact, conformance tests, and docs describe the opt-in field and truncation limit"
+      ],
+      "out_of_scope": [
+        "Replacing BEAM message tracing (@tag trace_messages)",
+        "Enabling captured logs by default"
+      ],
+      "body": "Add an opt-in `--include-logs` flag to expose `%ExUnit.Test{}.logs` in JSON output with an explicit character truncation cap and clear semantics for absent/empty logs. Distinct from `@tag trace_messages` (which records BEAM send/receive flow).\n\nBefore starting, inspect `.agents/skills/`, `.claude/skills/`, and global skills, load and apply all matching skills (`code-style`, `elixir-idioms`, `testing`, `ex-unit-json`), and report which skills were applied.\n",
+      "scored_at": "2026-12-29",
       "cross_repo": []
     },
     {
       "id": 27,
       "phase": 2,
       "bundle": "future",
-      "status": "pending",
+      "status": "superseded",
       "title": "CI systems integration",
       "scores": {
         "d": 4,
@@ -706,7 +735,7 @@
       "id": 28,
       "phase": 2,
       "bundle": "future",
-      "status": "pending",
+      "status": "superseded",
       "title": "Custom output templates",
       "scores": {
         "d": 6,
@@ -808,38 +837,56 @@
       "id": 32,
       "phase": 2,
       "bundle": "infrastructure",
+      "milestone": "v1_0",
       "status": "pending",
-      "title": "Honor Mix regexes in test_coverage ignore_modules",
+      "title": "Deliver one coherent JSON document across umbrella, quiet, output, and --cover modes",
       "scores": {
-        "d": 3,
-        "b": 7,
-        "u": 6
+        "d": 7,
+        "b": 9,
+        "u": 9
       },
-      "eff": 2.17,
-      "dep_layer": 0,
-      "unlocks": 0,
-      "markers": [],
-      "depends_on": [],
-      "assignee": "cursor",
-      "model": "composer-1.5",
+      "eff": 1.29,
+      "dep_layer": 1,
+      "unlocks": 1,
+      "markers": [
+        "bug"
+      ],
+      "depends_on": [
+        35
+      ],
+      "assignee": "claude",
       "acceptance_criteria": [
-        "A `%Regex{}` in test_coverage ignore_modules excludes matching modules from mix test.json --cover totals",
-        "Atom entries in the same list still exclude those exact modules",
-        "A module that matches neither still contributes to total_percentage",
-        "README / moduledoc show both an atom and a regex ignore_modules example"
+        "Running mix test.json from an umbrella root emits exactly one parseable JSON document to stdout (both with and without --quiet, without ==> app_a noise corrupting JSON)",
+        "Relative --output paths in an umbrella resolve once against the invocation directory and never double-count across child apps or across repeated runs",
+        "Green umbrella runs in default failures-only mode preserve an empty \"tests\": [] array, maintain deterministic cross-app test ordering, and --compact emits coherent aggregate output including module_failures",
+        "Programmatic Formatter usage (ExUnit.configure(formatters: [ExUnitJSON.Formatter])) does not merge stale results from a previous run's output file",
+        "Concurrent mix test.json invocations use collision-free temporary paths (not VM-local unique_integer alone) with cleanup on normal and error paths, and an explicit --output write failure exits non-zero",
+        "--quiet suppresses console log noise without overriding global Logger level to :debug in a way that alters capture_log test outcomes relative to mix test",
+        "Duplicated finalization paths in Mix.Tasks.Test.Json are consolidated, CLI manifest/hint handling honors MIX_BUILD_PATH and avoids \"0 test(s) failed previously\" or eating following flags as option values, and unit tests exercise production functions rather than duplicated private copies",
+        "A `%Regex{}` in test_coverage ignore_modules excludes matching modules from mix test.json --cover totals while atom entries keep exact matching",
+        "mix test.json --cover does not silently inject --exclude coverage_unit into consumer test runs (this repo's own mix ci/coverage run configures its exclusion explicitly)",
+        "A --cover-threshold breach always exits non-zero, including when output writing fails or --compact is combined with --cover, and incomplete instrumentation or failed module analysis cannot silently produce a passing 100% coverage gate",
+        "Umbrella --cover either aggregates child app coverage accurately or rejects unsupported umbrella --cover explicitly with a non-zero exit before running tests, and README/moduledoc document ignore_modules and umbrella coverage behavior"
       ],
       "out_of_scope": [
-        "Changing --cover-threshold semantics",
-        "A new CLI flag for exclusions"
+        "Adding a new CLI flag for module exclusions",
+        "Auto-retry verdict logic (Task 35)"
       ],
-      "files_to_modify": [
-        "lib/ex_unit_json/coverage.ex",
+      "touches": [
         "lib/mix/tasks/test_json.ex",
-        "test/ex_unit_json/coverage_test.exs"
+        "lib/ex_unit_json/formatter.ex",
+        "lib/ex_unit_json/compact_output.ex",
+        "lib/ex_unit_json/config.ex",
+        "lib/ex_unit_json/coverage.ex",
+        "test/ex_unit_json/formatter_test.exs",
+        "test/ex_unit_json/coverage_test.exs",
+        "test/mix/tasks/test_json_test.exs",
+        "test/golden_test.exs",
+        "README.md"
       ],
-      "body": "`mix test.json --cover` reads `Mix.Project.config()[:test_coverage][:ignore_modules]` but then excludes with `mod in ignore_modules` (ExUnitJSON.Coverage.collect/1). Mix's own `mix test --cover` matches both atoms and regexes via `Mix.Tasks.Cover.ignored_any?/2` (`%Regex{}` against `inspect(mod)`, otherwise `mod == other`).\n\nConsumers that follow the Mix contract — zen_websocket's mix.exs uses `~r/^ZenWebsocket.Examples./` and `~r/^Mix.Tasks./` — get a silent no-op on the JSON coverage gate. Regex structs never equal a module atom, so those modules stay in the total and drag the percentage down. Confirmed 2026-08-21 against ex_unit_json 0.6.0 (hex) and Mix 1.20.2: Coverage.collect/1 line is `Enum.reject(&(&1 in ignore_modules))`; Mix.Tasks.Cover.ignored_any?/2 is the regex-aware matcher.\n\nMatch Mix: treat `%Regex{}` entries as `Regex.match?(re, inspect(mod))` and keep atom equality for the rest. Docs currently show only `[MyApp.GeneratedModule]` — add a regex example. zen_websocket R056 worked around this by listing matching atoms next to the regexes; once this ships, that atom list can go away.\n",
+      "body": "Consolidated 2026-12-29 (3-model review, live-reproduced on Elixir 1.20.4 / OTP 29.1) to fix coupled output, umbrella, `--quiet`, and `--cover` defects across `Mix.Tasks.Test.Json`, `ExUnitJSON.Formatter`, and `ExUnitJSON.Coverage` in one coherent pass:\n\n1. **Umbrella output broken across modes**:\n   - Without `--output`, umbrella stdout emits two separate JSON documents; with `--quiet`, `==> app_a` prefixes corrupt JSON and green default runs drop `\"tests\": []` (`formatter.ex:255-256`).\n   - Relative `--output` paths resolve inside each child app directory and accumulate stale counts across runs (`test_json.ex:265-268`, `formatter.ex:198-205`).\n   - `--compact` concatenates separate per-app summaries and drops `module_failures` completely (`formatter.ex:113-115,227-232`).\n   - Merged umbrella tests are concatenated rather than deterministically re-sorted.\n2. **Programmatic mode stale-file contamination**: documented programmatic `ExUnit.configure(formatters: [ExUnitJSON.Formatter])` merges prior output files on disk so a second green run reports `\"failed\"`.\n3. **Temp-file collisions & silent write failures**: `System.unique_integer([:positive])` is only unique per VM (reproduced: 24 runs produced only 14 distinct paths, one colliding 6 times — parallel runs can corrupt or delete each other's output, plus predictable `/tmp` names). Explicit `--output` write errors currently print to stderr and exit 0.\n4. **`--quiet` mutates `capture_log` test outcomes**: `formatter.ex:71-76` resets global `Logger` level to `:debug`, turning a passing `capture_log` test under `level: :warning` red (and diverging from `mix test` and retry runs).\n5. **CLI option/manifest & test hygiene**: `extract_json_opts` (`test_json.ex:346-379`) swallows a following flag as the value for `--output`/`--filter-out`/`--cover-threshold`; `failures_file/0` ignores `MIX_BUILD_PATH` (`test_json.ex:505-510`); empty `.mix_test_failures` emits `\"0 test(s) failed previously\"`; `test/mix/tasks/test_json_test.exs:1329-1401` tests duplicated copies of private production functions instead of real code; `Mix.Tasks.Test.Json` has redundant finalization branches and dead helpers (`return_ok/0`, unused `Config` predicates, no-op `Formatter.terminate/2`).\n6. **`--cover` accuracy, regex `ignore_modules`, and threshold enforcement**:\n   - `Coverage.collect/1` (`coverage.ex:101`) uses `mod in ignore_modules`, silently ignoring Mix `%Regex{}` patterns (Mix's `Mix.Tasks.Cover.ignored_any?/2` matches regexes against `inspect(mod)`).\n   - Hardcoded `--exclude coverage_unit` (`test_json.ex:430`) leaks to all consumer projects; move it to this repo's own `mix ci` / test invocation only.\n   - `--cover-threshold` is bypassed on unwritable `--output` (exits 0 despite breach), instrumentation errors only warn on stderr, and 0 measured lines evaluates to `100.0%` (`coverage.ex:120`) while dropping modules whose `:cover.analyse/3` errored.\n   - Umbrella `--cover` crashes (`Mix.Project.compile_path/0` raises `RuntimeError`, and `project_module?/1` checks root `lib/` without a trailing slash boundary) — either aggregate child app coverage cleanly or reject unsupported umbrella `--cover` explicitly with a non-zero exit before running tests.\n\nBlast radius: CLI output delivery, umbrella support, formatter lifecycle, and coverage gating. Depends on Task 35 to avoid conflicting edits in `test_json.ex`/`formatter.ex`.\n\nBefore starting, inspect `.agents/skills/`, `.claude/skills/`, and global skills, load and apply all matching skills (`code-style`, `elixir-idioms`, `testing`, `ex-unit-json`), and report which skills were applied.\n",
       "created_at": "2026-08-21",
-      "scored_at": "2026-08-21",
+      "scored_at": "2026-12-29",
       "cross_repo": []
     },
     {
@@ -850,30 +897,35 @@
       "status": "pending",
       "title": "Machine-readable output schema + conformance test",
       "scores": {
-        "d": 4,
-        "b": 9,
-        "u": 8
+        "d": 5,
+        "b": 10,
+        "u": 9
       },
-      "eff": 2.13,
-      "dep_layer": 0,
+      "eff": 1.9,
+      "dep_layer": 2,
       "unlocks": 0,
       "markers": [],
-      "depends_on": [],
+      "depends_on": [
+        35,
+        36,
+        32
+      ],
+      "assignee": "claude",
       "acceptance_criteria": [
-        "A machine-readable schema artifact describing the v1 output lives in the repo and ships in the Hex package",
-        "A test validates real `mix test.json` output against that artifact and fails when the emitter produces a key the schema does not describe",
-        "flaky[], retry{}, coverage{}, per-test trace, and per-test filtered are each described by the schema and exercised by at least one test",
-        "The --compact JSONL line shape (f/n/s/e/x) is described and exercised",
-        "The Output Schema section of ROADMAP.md lists every key the schema artifact describes"
+        "A machine-readable JSON Schema artifact describing the v1 output (standard document and --compact JSONL lines) lives in the repo and ships in the Hex package tarball",
+        "Conformance tests validate raw, unmodified real `mix test.json` stdout/file output (no regex stripping of preamble) against the schema artifact across green, failing, flaky/retry, module_failures, coverage, trace, filtered, error_groups, hint, and compact runs",
+        "Negative control tests prove that an unknown emitted key, wrong nullability (e.g. \"nil\" string), or invalid type fails conformance",
+        "ROADMAP.md and lib/ex_unit_json.ex schema documentation agree with the artifact — including exact overflow vs dropped semantics for trace, failures: [] presence, covered_lines/threshold/threshold_met, and failure kind values",
+        "Every key emitted by the formatter is described by the schema artifact and exercised by at least one real subprocess test"
       ],
       "out_of_scope": [
         "Publishing the schema to an external registry or schemastore",
         "Adding a runtime dependency — a test-only dependency is acceptable",
-        "Designing a schema v2 or changing any existing key"
+        "Designing a schema v2"
       ],
-      "body": "The JSON contract is this library's product, and it has silently drifted from its documentation.\n\nVerified 2026-08-22 against 0.6.1: the \"Output Schema v1\" section of ROADMAP.md is the only schema documentation in the repo (README has no schema section), and it omits three shipped surfaces — the per-test `trace` block added in 0.6.0 (json_encoder.ex:98), the per-test `filtered: true` marker added with Task 18 (filters.ex:85), and the entire `--compact` JSONL key set `f`/`n`/`s`/`e`/`x` (compact_output.ex:82-100). On the test side, `test/golden_test.exs` asserts stacktrace frame shape and little else; nothing pins `flaky[]`, `retry{}`, `trace`, `coverage`, or `filtered`.\n\nThe drift is the predictable outcome of documenting a contract in prose and verifying it by hand. Three additive keys landed across 0.4.0-0.6.0 and none of them reached the doc. Tasks 20 and 23 propose two more.\n\nShip a machine-readable schema artifact plus a test that validates real captured `mix test.json` output against it, so an additive key cannot land undocumented. The artifact doubles as the thing downstream AI consumers can be pointed at instead of prose.\n\nCover every root key the formatter can emit — version, seed, summary, tests, flaky, retry, module_failures, error_groups, coverage, hint — the full test object including trace and filtered, and the compact line shape. Drive the conformance test from real output produced by a run, not from hand-written fixtures: a fixture written by the same person who wrote the schema ratifies the guess instead of testing it.\n",
+      "body": "The JSON contract is this library's product, and prose documentation has repeatedly drifted from actual emitter output.\n\nRefined 2026-12-29 (3-model review, correcting stale 2026-08-22 premises): commit `c0e0949` already added `trace`, `filtered`, and `--compact` sections to `ROADMAP.md`, and `lib/ex_unit_json.ex` carries a second extensive Output Schema v1 section (previously overlooked by this task). Remaining verified drifts between emitter and docs:\n- `ROADMAP.md` swaps `trace.overflow` (actually hard event budget reached) and `trace.dropped` (actually ring-buffer evictions).\n- `ROADMAP.md` says `failures` appears only when failed, whereas `JSONEncoder` emits `failures: []` on passing tests (`lib/ex_unit_json.ex` is right).\n- `ROADMAP.md` omits `covered_lines` per module and `threshold`/`threshold_met` in Coverage.\n- `lib/ex_unit_json.ex` omits `trace`, `filtered`, `--compact`, and `ExUnitJSON.Trace`, still shows `~> 0.4`, and narrows `failure.kind` to 4 literals even though `encode_failure_kind/2` emits inspected terms for linked exits.\n- `test/golden_test.exs` currently wraps assertions behind `if` guards that can pass vacuously and strips stdout noise with a regex before decoding.\n\nShip a machine-readable schema artifact inside the Hex package, reconcile `ROADMAP.md` and `lib/ex_unit_json.ex` against it, and enforce strict conformance (plus negative controls) on real unmodified output once the v1 value/verdict/umbrella/coverage tasks land.\n\nBefore starting, inspect `.agents/skills/`, `.claude/skills/`, and global skills, load and apply all matching skills (`code-style`, `elixir-idioms`, `testing`, `ex-unit-json`), and report which skills were applied.\n",
       "created_at": "2026-08-22",
-      "scored_at": "2026-08-22",
+      "scored_at": "2026-12-29",
       "cross_repo": []
     },
     {
@@ -882,32 +934,184 @@
       "bundle": "infrastructure",
       "milestone": "v1_0",
       "status": "pending",
-      "title": "GitHub Actions CI with an Elixir/OTP matrix",
+      "title": "GitHub Actions CI matrix and dev/fixture dependency advisory remediation",
       "scores": {
-        "d": 3,
-        "b": 8,
-        "u": 6
+        "d": 4,
+        "b": 9,
+        "u": 9
       },
-      "eff": 2.33,
+      "eff": 2.25,
       "dep_layer": 0,
       "unlocks": 0,
-      "markers": [],
+      "markers": [
+        "security"
+      ],
       "depends_on": [],
+      "assignee": "codex",
       "acceptance_criteria": [
-        "A workflow runs on push and on pull request and executes the existing `mix ci` gate",
-        "The matrix covers at least the supported floor (Elixir 1.18 / OTP 27) and the current Elixir release",
-        "The subprocess integration suites under test_apps/ run in CI rather than being skipped",
-        "A failing test or a coverage-threshold breach fails the workflow",
-        "README shows the build status"
+        "mix hex.audit reports zero unresolved advisories on both the root lockfile and test_apps/phoenix_app/mix.lock while preserving ex_unit_json's zero-runtime-dependency contract",
+        "A GitHub Actions workflow runs on push and pull request across at least the supported floor (Elixir 1.18 / OTP 27) and the current release from .tool-versions",
+        "All subprocess integration suites under test_apps/ (including phoenix_app after fetching its deps, logger_app, coverage_app, umbrella_app) execute and pass locally and in CI",
+        "The :coverage_unit test suite runs explicitly uninstrumented so Mix/Coverage unit tests are not excluded by the --cover run",
+        "CI runs tests with --no-retry so broken tests cannot hide behind auto-retry, and a failing test or coverage-threshold breach fails the workflow",
+        "The Elixir 1.18 / OTP 27 floor leg cleanly handles dev/test analyzers whose Elixir floor is ~> 1.19 (ex_ast via reach, dialyzer_json), while the current Elixir leg runs the full quality gate",
+        "README shows the build status badge and accurately states the Elixir 1.18+ / OTP 27+ requirement"
       ],
       "out_of_scope": [
         "Publishing to Hex from CI",
-        "Adding checks beyond what `mix ci` already runs",
-        "Release automation or changelog generation"
+        "Release automation or changelog generation",
+        "Adding any runtime dependency to ex_unit_json"
       ],
-      "body": "There is no `.github/workflows/` directory at all — verified 2026-08-22, the path does not exist.\n\nThe Risk Assessment table has listed \"ExUnit formatter API changes → Mitigation: pin to stable API, test against multiple Elixir versions\" since Phase 1. That mitigation was never implemented. A published Hex package that couples tightly to the ExUnit formatter callbacks, to Mix's coverage internals, and to OTP-27 dynamic trace sessions currently has zero automated regression signal against any Elixir or OTP version other than whatever the maintainer's machine happens to run.\n\nAdd a workflow that runs the existing `mix ci` alias on push and pull request across a matrix of the supported Elixir/OTP range. The floor is Elixir 1.18 / OTP 27 — the built-in `:json` module and `:trace.session_create` both set it. Source the versions from `.tool-versions` where practical rather than duplicating pins that then drift.\n\nThe parts most likely to need workflow-specific handling are the coverage-gated run and the subprocess integration apps under `test_apps/`, which shell out via System.cmd and need their own deps fetched. Make sure they actually execute in CI instead of silently passing as no-ops.\n",
+      "touches": [
+        ".github/workflows/ci.yml",
+        "mix.exs",
+        "mix.lock",
+        "test_apps/phoenix_app/mix.exs",
+        "test_apps/phoenix_app/mix.lock",
+        "README.md"
+      ],
+      "body": "There is no `.github/workflows/` directory at all — verified 2026-12-29, the path does not exist.\n\nConsolidated 2026-12-29 (3-model review) to combine GitHub Actions CI setup with the coupled dev/fixture dependency advisory remediation:\n1. **Dev & fixture dependency advisories**: `mix hex.audit` reported unresolved advisories in the root dev/test `mix.lock`, and `test_apps/phoenix_app` currently fails all 3 Phoenix integration tests on a fresh checkout because its local deps are unfetched (`mix.lock` advisory status there must be checked after fetching). Update and vet lockfiles against upstream changelogs while preserving `ex_unit_json`'s zero-runtime-dependency contract.\n2. **Elixir 1.18 / OTP 27 floor compatibility**: `deps/ex_ast/mix.exs` (pulled in by `reach`) and `deps/dialyzer_json/mix.exs` declare `elixir: \"~> 1.19\"`, and both are enabled in `:test` in `mix.exs`. Confirm floor behavior and cleanly gate/separate Elixir 1.18 test execution from the current-Elixir full `mix ci` analyzer leg.\n3. **CI test & coverage rigor**: `test_apps/*` deps (especially `phoenix_app`) must be fetched before integration tests; the `:coverage_unit` suite must run uninstrumented with `--no-retry` alongside the coverage-gated run so broken tests cannot hide behind auto-retry or exclusions.\n4. **Docs**: add the CI status badge and document OTP 27+ explicitly alongside Elixir 1.18+ in `README.md` (`:json` and `:trace.session_create` both require OTP 27+).\n\nBefore starting, inspect `.agents/skills/`, `.claude/skills/`, and global skills, load and apply all matching skills (`phx-deps-audit`, `phx-deps-update`, `code-style`, `elixir-idioms`, `testing`, `ex-unit-json`), and report which skills were applied.\n",
       "created_at": "2026-08-22",
-      "scored_at": "2026-08-22",
+      "scored_at": "2026-12-29",
+      "cross_repo": []
+    },
+    {
+      "id": 35,
+      "phase": 2,
+      "bundle": "failed_iteration",
+      "milestone": "v1_0",
+      "status": "pending",
+      "title": "Preserve trustworthy suite verdicts across retries and Mix exit policies",
+      "scores": {
+        "d": 6,
+        "b": 10,
+        "u": 10
+      },
+      "eff": 1.67,
+      "dep_layer": 0,
+      "unlocks": 2,
+      "markers": [
+        "bug"
+      ],
+      "depends_on": [],
+      "assignee": "codex",
+      "acceptance_criteria": [
+        "A parameterized test where one parameter variant deterministically fails stays confirmed and exits non-zero with auto-retry enabled",
+        "A run truncated by --max-failures is never healed to summary.result == \"passed\" or exit 0",
+        "Running with --warnings-as-errors preserves a non-zero exit status even when flaky test failures heal on retry (no blind System.halt(0) override)",
+        "A module failure (setup_all or setup_all on_exit failure) always sets summary.result == \"failed\", even when all individual tests passed",
+        "Retry classification is strictly conservative: missing, un-rerun, or ambiguous retry results never mark a test or module failure as healed, and new failures discovered on retry remain visible",
+        "Empty or zero-match runs (--failed with no prior failures, --only matching no tests) align emitted verdict and process exit code with mix test",
+        "Genuinely healed flaky failures remain surfaced in flaky[] with exit 0 when no other failure or exit policy blocks the run"
+      ],
+      "out_of_scope": [
+        "Supporting more than one retry pass",
+        "Umbrella auto-retry orchestration",
+        "Changing --quiet Logger behavior (handled in Task 32)"
+      ],
+      "touches": [
+        "lib/ex_unit_json/retry.ex",
+        "lib/ex_unit_json/formatter.ex",
+        "lib/ex_unit_json/json_encoder.ex",
+        "lib/mix/tasks/test_json.ex",
+        "test/ex_unit_json/retry_test.exs",
+        "test/ex_unit_json/formatter_test.exs",
+        "test/mix/tasks/test_json_test.exs"
+      ],
+      "body": "3-model review (2026-12-29, live-reproduced on Elixir 1.20.4 / OTP 29.1) identified multiple paths where `mix test.json` exits 0 and reports `result: \"passed\"` despite deterministic failures or aborted suites:\n\n1. **Parameterized test identity collision** (`lib/ex_unit_json/retry.ex:85-93,139`): `Retry.merge/2` matches tests only by `{module, name}`. With `use ExUnit.Case, parameterize: [%{a: 1}, %{a: 2}]` where `a: 2` always fails and `a: 1` passes, the passing variant satisfies `id(test) in run2_passed_ids` and heals the deterministic failure to `result: \"passed\"` with exit 0 (`mix test` exits 2).\n2. **`--max-failures` truncation healed to green** (`lib/mix/tasks/test_json.ex:653-665,800-803`): when `--max-failures 1` aborts the suite and that single failure heals on retry, `System.halt(0)` reports `passed` even though the remaining tests never ran.\n3. **`--warnings-as-errors` masked by `System.halt(0)`** (`lib/mix/tasks/test_json.ex:802`): healing a flake bypasses Mix/ExUnit exit status and turns warning-induced exit 1 into exit 0.\n4. **`module_failures` reported as `\"passed\"`** (`lib/ex_unit_json/formatter.ex:421-440`): when a `setup_all` `on_exit` callback fails after tests passed, `summary.result` only checks `counts.failed > 0 or counts.invalid > 0` and emits `\"result\": \"passed\"` alongside non-empty `module_failures` while ExUnit exits 2.\n5. **Non-conservative module retry healing** (`lib/ex_unit_json/retry.ex:218-246`): `classify_modules/2` treats the mere absence of a module failure in run 2 (even when run 2 executed 0 tests) as healed and zeros out `summary.invalid`; new run-2 module failures are also dropped.\n6. **Empty / unmatched runs**: `--only nope` emits `result: \"passed\"` with exit 1, and `--failed` with no prior failures emits 0 bytes (breaking the README's recommended verification step).\n\nBlast radius: core verdict and exit-code contract of `mix test.json`. Verify with real subprocess tests asserting both raw JSON and exact exit codes independently.\n\nBefore starting, inspect `.agents/skills/`, `.claude/skills/`, and global skills, load and apply all matching skills (`code-style`, `elixir-idioms`, `testing`, `ex-unit-json`), and report which skills were applied.\n",
+      "created_at": "2026-12-29",
+      "scored_at": "2026-12-29",
+      "cross_repo": []
+    },
+    {
+      "id": 36,
+      "phase": 2,
+      "bundle": "output_fields",
+      "milestone": "v1_0",
+      "status": "pending",
+      "title": "Make JSON encoding total and settle v1 value semantics",
+      "scores": {
+        "d": 4,
+        "b": 9,
+        "u": 8
+      },
+      "eff": 2.13,
+      "dep_layer": 0,
+      "unlocks": 2,
+      "markers": [
+        "bug"
+      ],
+      "depends_on": [],
+      "assignee": "claude",
+      "acceptance_criteria": [
+        "Absent/nil scalar fields (such as stacktrace frame app/file/line, assertion expr, trace registered, seed) serialize as JSON null rather than the literal string \"nil\"",
+        "Tests with struct-valued tags (e.g. ~D[2024-01-01]), nested maps with non-string keys, improper lists, or invalid UTF-8 binaries in tags or failure messages produce valid parseable JSON instead of crashing the Formatter",
+        "flunk/1 and assertions with :ex_unit_no_meaningful_value omit or nullify sentinel fields instead of emitting \":ex_unit_no_meaningful_value\"",
+        "Elixir 1.20 internal tag :test_group is filtered out alongside other internal ExUnit tags",
+        "module_failures[].file is normalized relative to cwd using a path-boundary-safe prefix check (never corrupting sibling directories sharing a prefix)",
+        "ErrorGroups.truncate_pattern/1 measures character/grapheme length rather than byte_size so short multi-byte Unicode errors do not receive spurious ellipses",
+        "Stale truncation assertion (<= 10_003 in json_encoder_test.exs) is tightened to match the actual 500-char limit and all value changes are documented in CHANGELOG.md under v1"
+      ],
+      "out_of_scope": [
+        "Bumping schema version to v2",
+        "Umbrella aggregation and --compact module_failures layout (handled in Task 32)",
+        "Adding the machine-readable JSON Schema artifact (Task 33)"
+      ],
+      "touches": [
+        "lib/ex_unit_json/json_encoder.ex",
+        "lib/ex_unit_json/formatter.ex",
+        "lib/ex_unit_json/error_groups.ex",
+        "lib/ex_unit_json/compact_output.ex",
+        "test/ex_unit_json/json_encoder_test.exs",
+        "test/ex_unit_json/error_groups_test.exs",
+        "CHANGELOG.md"
+      ],
+      "body": "3-model review (2026-12-29, live-reproduced on Elixir 1.20.4 / OTP 29.1) uncovered JSON encoding crashes and value-contract bugs that must be settled before freezing Schema v1 (Task 33):\n\n1. **`nil` serialized as `\"nil\"` string**: raw Erlang `:json.encode/1` encodes Elixir `nil` (the atom `:nil`) as `\"nil\"` instead of JSON `null` (confirmed live: `\"app\": \"nil\"` in stacktrace frames; affects `seed`, `file`, `line`, `expr`, `registered`, `app`). Switch to Elixir's built-in `JSON` module or map `nil` to `:null` consistently, and document this pre-1.0 bugfix in `CHANGELOG.md`.\n2. **Formatter crashes with Exit 1 and no JSON on valid ExUnit inputs**:\n   - Struct-valued tags like `@tag day: ~D[2024-01-01]` crash with `Protocol.UndefinedError` because `encode_tag_value/1` matches `is_map(value)` before excluding structs (`lib/ex_unit_json/json_encoder.ex:194`) and Formatter encodes passing tests before filtering.\n   - Invalid UTF-8 binaries in error messages/tags, improper lists, and complex map keys crash `:json.encode/1`.\n3. **Internal ExUnit sentinels/tags leak into output**: `flunk/1` emits `\"expr\": \":ex_unit_no_meaningful_value\"`, `\"left\": \":ex_unit_no_meaningful_value\"`, `\"right\": \":ex_unit_no_meaningful_value\"` (`json_encoder.ex:247-255`), and Elixir 1.20's `:test_group` tag leaks as `\"test_group\": \"\"` (`json_encoder.ex:18-28`).\n4. **Path normalization & Unicode truncation**: `module_failures[].file` is emitted absolute (`formatter.ex:178`), `make_relative/1` (`json_encoder.ex:354-357`) corrupts sibling dirs sharing a cwd prefix, and `ErrorGroups.truncate_pattern/1` (`error_groups.ex:113-115`) checks `byte_size` before `String.slice`.\n5. **Test hygiene**: `test/ex_unit_json/json_encoder_test.exs:432` still asserts `<= 10_003` from before Task 10 lowered `@value_char_limit` to 500; negative controls must exercise the final JSON encoder, not just intermediate Elixir maps.\n\nBlast radius: persisted JSON value representation across all v1 consumers; must land before Task 33 locks the schema.\n\nBefore starting, inspect `.agents/skills/`, `.claude/skills/`, and global skills, load and apply all matching skills (`code-style`, `elixir-idioms`, `testing`, `ex-unit-json`), and report which skills were applied.\n",
+      "created_at": "2026-12-29",
+      "scored_at": "2026-12-29",
+      "cross_repo": []
+    },
+    {
+      "id": 37,
+      "phase": 2,
+      "bundle": "future",
+      "status": "pending",
+      "title": "Harden BEAM message tracing isolation and resource lifecycle",
+      "scores": {
+        "d": 5,
+        "b": 7,
+        "u": 6
+      },
+      "eff": 1.3,
+      "dep_layer": 0,
+      "unlocks": 0,
+      "markers": [
+        "bug"
+      ],
+      "depends_on": [],
+      "assignee": "codex",
+      "acceptance_criteria": [
+        "Concurrent and parameterized traced tests use a per-execution trace identity so parallel variants cannot overwrite or cross-contaminate each other's trace entries",
+        "Mailbox snapshots are strictly scoped to processes belonging to the test's own process tree and bound copied message counts safely without pulling unrelated global/shared processes",
+        "Trace session creation uses a fixed session name (OTP 27+ supports concurrent identically-named trace sessions) rather than minting a fresh permanent atom per traced test",
+        "Unconsumed trace entries have bounded retention even if the formatter never consumes them, and Recorder.await/1 handles slow flushes predictably without silently losing traces",
+        "Tests verify concurrent/parameterized isolation, process-tree mailbox scoping, and ring-size configuration (replacing the vacuous assert true test)"
+      ],
+      "out_of_scope": [
+        "Dead test-process mailbox reconstruction",
+        "Reconciling ROADMAP.md overflow/dropped prose documentation (covered by Task 33)",
+        "Changing the `:strict_monotonic_timestamp` nanosecond-to-microsecond conversion (div/2 by 1000 is already correct per OTP docs)"
+      ],
+      "touches": [
+        "lib/ex_unit_json/trace.ex",
+        "lib/ex_unit_json/trace/recorder.ex",
+        "lib/ex_unit_json/trace/store.ex",
+        "lib/ex_unit_json/formatter.ex",
+        "test/ex_unit_json/trace_test.exs"
+      ],
+      "body": "3-model review (2026-12-29) identified isolation and resource-lifecycle gaps in opt-in `@tag trace_messages` (`lib/ex_unit_json/trace/*`):\n\n1. **Key collisions**: `ExUnitJSON.Trace` keys `Trace.Store` by `{context.module, context.test}`, which collides across parameterized test variants and concurrent executions sharing a name.\n2. **Unscoped / unbounded mailbox snapshots**: `Recorder.track_seen/3` adds any destination pid (`to`) into `state.seen`, so `snapshot_mailboxes/1` can inspect processes outside the test's own process tree and calls `:erlang.process_info(pid, [:messages, ...])` copying the entire mailbox before truncating with `Enum.take/2`.\n3. **Permanent atom creation per test**: `Recorder.init/1` builds `:\"ex_unit_json_trace_#{unique_integer}\"` for every traced test; OTP 27+ allows reusing a fixed atom name across concurrent `:trace.session_create/3` sessions (verified 2026-12-29).\n4. **Retention & test coverage**: `Trace.Store` cleanup currently relies solely on `Formatter` `suite_finished`; `test/ex_unit_json/trace_test.exs:270-273` tests integer ring sizing with `assert true`.\n\nNote: kept intentionally outside the `v1_0` milestone because tracing is an opt-in diagnostic feature and can land independently without blocking the core 1.0 schema/verdict gate.\n\nBefore starting, inspect `.agents/skills/`, `.claude/skills/`, and global skills, load and apply all matching skills (`code-style`, `elixir-idioms`, `testing`, `ex-unit-json`), and report which skills were applied.\n",
+      "created_at": "2026-12-29",
+      "scored_at": "2026-12-29",
       "cross_repo": []
     }
   ]

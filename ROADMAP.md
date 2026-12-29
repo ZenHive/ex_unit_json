@@ -28,11 +28,11 @@
 - No external dependencies for core functionality
 
 <!-- FOCUS:BEGIN -->
-**Focus phase:** 2 — Future Enhancements (10 of 23 done · 0 in progress)
+**Focus phase:** 2 — Future Enhancements (10 of 26 done · 0 in progress)
 
 **Last shipped:** no recent shipments
 
-**Up next:** Task 34 — GitHub Actions CI with an Elixir/OTP matrix [D:3/B:8/U:6 → Eff:2.33] 🎯
+**Up next:** Task 34 — GitHub Actions CI matrix and dev/fixture dependency advisory remediation [D:4/B:9/U:9 → Eff:2.25] 🎯
 <!-- FOCUS:END -->
 
 <!-- MILESTONES:BEGIN -->
@@ -40,8 +40,8 @@
 
 - **target_version:** 1.0.0
 - **status:** 🔄 active
-- **hypothesis:** Tests whether the output schema is stable and self-describing enough that AI agents and CI can depend on it directly — a machine-readable artifact plus a conformance test, rather than prose a consumer has to re-read and a set of undocumented keys they have to discover from real output.
-- **pinned tasks:** 0/2 done
+- **hypothesis:** Tests whether AI agents and CI can act on mix test.json output alone: its verdict and exit code agree with mix test (except intentional flaky healing), every invocation yields one valid document across single-app and umbrella projects, and a shipped machine-readable schema describes every emitted key.
+- **pinned tasks:** 0/5 done
 <!-- MILESTONES:END -->
 
 ---
@@ -94,26 +94,29 @@ additive by design — the conformance test makes adding a key safe.
 | Task 13 | ✅ | 🎁 **output_fields** · Default to failures-only output [D:3/B:9/U:9 → Eff:3.0?] 🎯 |
 | Task 17 | ✅ | 🎁 **output_fields** · --first-failure quick-iteration mode [D:2/B:5/U:5 → Eff:2.5?] 🎯 |
 | Task 18 | ✅ | 🎁 **output_fields** · --filter-out 'pattern' [D:4/B:8/U:8 → Eff:2.0?] 🎯 |
-| Task 20 | ⬜ | 🎁 **output_fields** · Per-test failure_message convenience field [D:2/B:5/U:4 → Eff:2.25] 🎯 |
-| Task 21 | ⬜ | 🎁 **output_fields** · --filter-in 'pattern' [D:2/B:5/U:5 → Eff:2.5?] 🎯 |
-| Task 22 | ⬜ | 🎁 **output_fields** · --min-duration MS filter [D:2/B:4/U:4 → Eff:2.0?] 🎯 |
+| Task 20 | ⛔ | 🎁 **output_fields** · Per-test failure_message convenience field [D:2/B:5/U:4 → Eff:2.25?] 🎯 |
+| Task 21 | ⛔ | 🎁 **output_fields** · --filter-in 'pattern' [D:2/B:5/U:5 → Eff:2.5?] 🎯 |
+| Task 22 | ⛔ | 🎁 **output_fields** · --min-duration MS filter [D:2/B:4/U:4 → Eff:2.0?] 🎯 |
 | Task 15 | ✅ | 🎁 **failed_iteration** · Warn-by-default for --failed usage [D:3/B:9/U:9 → Eff:3.0?] 🎯 |
 | Task 16 | ✅ | 🎁 **failed_iteration** · Smart --failed hint [D:2/B:6/U:6 → Eff:3.0?] 🎯 |
 | Task 19 | ✅ | 🎁 **error_grouping** · --group-by-error [D:6/B:7/U:7 → Eff:1.17?] 📋 |
-| Task 23 | ⬜ | 🎁 **error_grouping** · Error type classification [D:5/B:6/U:6 → Eff:1.2?] 📋 |
-| Task 24 | ⬜ | 🎁 **error_grouping** · --group-by TAG option [D:6/B:6/U:6 → Eff:1.0?] 📋 |
+| Task 23 | ⬜ | 🎁 **error_grouping** · Expose exception module name in structured failures [D:3/B:6/U:4 → Eff:1.67] 🚀 |
+| Task 24 | ⛔ | 🎁 **error_grouping** · --group-by TAG option [D:6/B:6/U:6 → Eff:1.0?] 📋 |
 | Task 12 | ✅ | 🎁 **infrastructure** · Umbrella project support [D:3/B:7/U:7 → Eff:2.33?] 🎯 |
 | Task 14 | ✅ | 🎁 **infrastructure** · Code coverage with --cover [D:5/B:7/U:7 → Eff:1.4?] 📋 |
-| Task 25 | ⬜ | 🎁 **future** · --list flag for test discovery [D:3/B:5/U:5 → Eff:1.67?] 🚀 |
-| Task 26 | ⬜ | 🎁 **future** · Captured logs inclusion (--include-logs) [D:4/B:5/U:5 → Eff:1.25?] 📋 |
-| Task 27 | ⬜ | 🎁 **future** · CI systems integration [D:4/B:5/U:5 → Eff:1.25?] 📋 |
-| Task 28 | ⬜ | 🎁 **future** · Custom output templates [D:6/B:4/U:4 → Eff:0.67?] ⚠️ |
+| Task 25 | ⬜ | 🎁 **future** · Support test discovery via --dry-run / --list [D:3/B:5/U:4 → Eff:1.5] 🚀 |
+| Task 26 | ⬜ | 🎁 **future** · Captured logs inclusion (--include-logs) [D:3/B:5/U:4 → Eff:1.5] 🚀 |
+| Task 27 | ⛔ | 🎁 **future** · CI systems integration [D:4/B:5/U:5 → Eff:1.25?] 📋 |
+| Task 28 | ⛔ | 🎁 **future** · Custom output templates [D:6/B:4/U:4 → Eff:0.67?] ⚠️ |
 | Task 29 | ⛔ | 🎁 **future** · Optional Jason fallback [D:4/B:5/U:5 → Eff:1.25?] 📋 |
 | Task 30 | ✅ | 🎁 **failed_iteration** · Automatic retry-on-flaky (default ON) [D:7/B:9/U:9 → Eff:1.29?] 📋 |
 | Task 31 | ✅ | 🎁 **future** · BEAM message flight-recorder (@tag trace_messages) [D:7/B:6/U:5 → Eff:0.79?] ⚠️ |
-| Task 32 | ⬜ | 🎁 **infrastructure** · Honor Mix regexes in test_coverage ignore_modules [D:3/B:7/U:6 → Eff:2.17] 🎯 |
-| Task 33 | ⬜ | 🎁 **infrastructure** · 🚀 **v1_0** · Machine-readable output schema + conformance test [D:4/B:9/U:8 → Eff:2.12] 🎯 |
-| Task 34 | ⬜ | 🎁 **infrastructure** · 🚀 **v1_0** · GitHub Actions CI with an Elixir/OTP matrix [D:3/B:8/U:6 → Eff:2.33] 🎯 |
+| Task 32 | ⬜ | 🎁 **infrastructure** · 🚀 **v1_0** · 🐛 Deliver one coherent JSON document across umbrella, quiet, output, and --cover modes [D:7/B:9/U:9 → Eff:1.29] 📋 |
+| Task 33 | ⬜ | 🎁 **infrastructure** · 🚀 **v1_0** · Machine-readable output schema + conformance test [D:5/B:10/U:9 → Eff:1.9] 🚀 |
+| Task 34 | ⬜ | 🎁 **infrastructure** · 🚀 **v1_0** · 🔒 GitHub Actions CI matrix and dev/fixture dependency advisory remediation [D:4/B:9/U:9 → Eff:2.25] 🎯 |
+| Task 35 | ⬜ | 🎁 **failed_iteration** · 🚀 **v1_0** · 🐛 Preserve trustworthy suite verdicts across retries and Mix exit policies [D:6/B:10/U:10 → Eff:1.67] 🚀 |
+| Task 36 | ⬜ | 🎁 **output_fields** · 🚀 **v1_0** · 🐛 Make JSON encoding total and settle v1 value semantics [D:4/B:9/U:8 → Eff:2.12] 🎯 |
+| Task 37 | ⬜ | 🎁 **future** · 🐛 Harden BEAM message tracing isolation and resource lifecycle [D:5/B:7/U:6 → Eff:1.3] 📋 |
 <!-- TASKS:END -->
 
 ---
