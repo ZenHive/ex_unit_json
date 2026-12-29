@@ -120,6 +120,19 @@ defmodule Mix.Tasks.Test.JsonTest do
       assert rest == []
     end
 
+    test "does not swallow a following flag as an option value" do
+      for flag <- ["--output", "--filter-out", "--cover-threshold"], next <- ["--quiet", "-n"] do
+        assert_raise Mix.Error, ~r/#{flag} requires a value/, fn -> parse_args([flag, next]) end
+      end
+
+      assert_raise Mix.Error, ~r/--output requires a value/, fn -> parse_args(["--output"]) end
+    end
+
+    test "accepts --filter-out patterns that start with a dash but are no flag" do
+      {opts, []} = parse_args(["--filter-out", "-32000", "--filter-out", "- expected"])
+      assert opts[:filter_out] == ["-32000", "- expected"]
+    end
+
     test "parses multiple options together" do
       {opts, rest} = parse_args(["--summary-only", "--failures-only", "--output", "out.json"])
 
@@ -632,7 +645,7 @@ defmodule Mix.Tasks.Test.JsonTest do
     end
 
     @tag :integration
-    test "--output with invalid path prints error to stderr but doesn't crash" do
+    test "--output with invalid path prints an error and exits non-zero" do
       {test_file, cleanup} =
         create_temp_test_file("""
         defmodule IntegrationInvalidPathTest do
@@ -649,8 +662,7 @@ defmodule Mix.Tasks.Test.JsonTest do
       try do
         {output, exit_code} = run_mix_test_json([test_file, "--output", invalid_path])
 
-        # Tests still pass - file write error is handled gracefully
-        assert exit_code == 0
+        assert exit_code == 1
         # Error message should appear in output (stderr merged with stdout)
         assert length(Regex.scan(~r/Failed to write JSON output/, output)) == 1
       after
@@ -1383,6 +1395,20 @@ defmodule Mix.Tasks.Test.JsonTest do
     end
   end
 
+  describe "threshold_met?/2" do
+    test "compares line counts instead of the rounded percentage" do
+      almost = %{"covered_lines" => 20_000, "total_lines" => 20_001, "total_percentage" => 100.0}
+      refute Json.threshold_met?(almost, 100.0)
+      assert Json.threshold_met?(almost, 99.99)
+      assert Json.threshold_met?(%{almost | "covered_lines" => 20_001}, 100.0)
+    end
+
+    test "is never met when nothing or not everything was measured" do
+      refute Json.threshold_met?(%{"covered_lines" => 0, "total_lines" => 0}, 0.0)
+      refute Json.threshold_met?(%{"covered_lines" => 5, "total_lines" => 5, "unmeasured_modules" => ["A"]}, 0.0)
+    end
+  end
+
   describe "clear_output_file/1" do
     test "removes an existing file" do
       path = Path.join(System.tmp_dir!(), "clear_test_#{System.unique_integer([:positive])}.json")
@@ -1436,7 +1462,7 @@ defmodule Mix.Tasks.Test.JsonTest do
     end
   end
 
-  describe "check_failed_usage/2 enforcement" do
+  describe "check_failed_usage/3 enforcement" do
     setup do
       # Store original config
       original_enforce = Application.get_env(:ex_unit_json, :enforce_failed)
@@ -1451,41 +1477,41 @@ defmodule Mix.Tasks.Test.JsonTest do
 
     test "returns :ok when no failures file exists", %{failures_file: failures_file} do
       # Don't create the file
-      assert check_failed_usage([], [], failures_file) == :ok
+      assert Json.check_failed_usage([], [], failures_file) == :ok
     end
 
     test "returns :ok when failures file is empty", %{failures_file: failures_file} do
       File.write!(failures_file, "")
-      assert check_failed_usage([], [], failures_file) == :ok
+      assert Json.check_failed_usage([], [], failures_file) == :ok
     end
 
     test "returns {:warn, count} when failures exist (default)", %{failures_file: failures_file} do
       File.write!(failures_file, :erlang.term_to_binary(["test/a.exs:1", "test/b.exs:2", "test/c.exs:3"]))
       Application.put_env(:ex_unit_json, :enforce_failed, false)
 
-      assert {:warn, 3} = check_failed_usage([], [], failures_file)
+      assert {:warn, 3} = Json.check_failed_usage([], [], failures_file)
     end
 
     test "returns {:error, :blocked, count} when enforce_failed config is true", %{failures_file: failures_file} do
       File.write!(failures_file, :erlang.term_to_binary(["test/a.exs:1", "test/b.exs:2"]))
       Application.put_env(:ex_unit_json, :enforce_failed, true)
 
-      assert {:error, :blocked, 2} = check_failed_usage([], [], failures_file)
+      assert {:error, :blocked, 2} = Json.check_failed_usage([], [], failures_file)
     end
 
     test "returns :ok when --no-warn is passed", %{failures_file: failures_file} do
       File.write!(failures_file, :erlang.term_to_binary(["test/a.exs:1"]))
-      assert check_failed_usage([no_warn: true], [], failures_file) == :ok
+      assert Json.check_failed_usage([no_warn: true], [], failures_file) == :ok
     end
 
     test "returns :ok when --failed is in test_args", %{failures_file: failures_file} do
       File.write!(failures_file, :erlang.term_to_binary(["test/a.exs:1"]))
-      assert check_failed_usage([], ["--failed"], failures_file) == :ok
+      assert Json.check_failed_usage([], ["--failed"], failures_file) == :ok
     end
 
     test "returns :ok when targeting specific file", %{failures_file: failures_file} do
       File.write!(failures_file, :erlang.term_to_binary(["test/a.exs:1"]))
-      assert check_failed_usage([], ["test/specific_test.exs"], failures_file) == :ok
+      assert Json.check_failed_usage([], ["test/specific_test.exs"], failures_file) == :ok
     end
 
     test "returns :ok when targeting directory", %{failures_file: failures_file} do
@@ -1494,7 +1520,7 @@ defmodule Mix.Tasks.Test.JsonTest do
 
       try do
         File.write!(failures_file, :erlang.term_to_binary(["test/a.exs:1"]))
-        assert check_failed_usage([], [temp_dir], failures_file) == :ok
+        assert Json.check_failed_usage([], [temp_dir], failures_file) == :ok
       after
         File.rm_rf!(temp_dir)
       end
@@ -1502,34 +1528,22 @@ defmodule Mix.Tasks.Test.JsonTest do
 
     test "returns :ok when using --only filter", %{failures_file: failures_file} do
       File.write!(failures_file, :erlang.term_to_binary(["test/a.exs:1"]))
-      assert check_failed_usage([], ["--only", "integration"], failures_file) == :ok
+      assert Json.check_failed_usage([], ["--only", "integration"], failures_file) == :ok
     end
 
     test "returns :ok when using --exclude filter", %{failures_file: failures_file} do
       File.write!(failures_file, :erlang.term_to_binary(["test/a.exs:1"]))
-      assert check_failed_usage([], ["--exclude", "slow"], failures_file) == :ok
+      assert Json.check_failed_usage([], ["--exclude", "slow"], failures_file) == :ok
     end
   end
 
   describe "hint helper functions" do
-    # These tests duplicate the private helper functions for test isolation.
-    # If the implementation changes, update both locations.
-
-    test "test_path?/1 detects .exs files" do
-      assert test_path?("test/foo_test.exs")
-      assert test_path?("test/foo_test.exs:42")
-      assert test_path?("test/nested/bar_test.exs:123")
-      refute test_path?("--failed")
-      refute test_path?("--only")
-      refute test_path?("integration")
-    end
-
     test "count_previous_failures/1 counts lines in file" do
       path = Path.join(System.tmp_dir!(), "test_failures_#{System.unique_integer([:positive])}")
       File.write!(path, :erlang.term_to_binary(["test/a.exs:1", "test/b.exs:2", "test/c.exs:3"]))
 
       try do
-        assert count_previous_failures(path) == 3
+        assert Json.count_previous_failures(path) == 3
       after
         File.rm!(path)
       end
@@ -1540,14 +1554,14 @@ defmodule Mix.Tasks.Test.JsonTest do
       File.write!(path, "")
 
       try do
-        assert count_previous_failures(path) == 0
+        assert Json.count_previous_failures(path) == 0
       after
         File.rm!(path)
       end
     end
 
     test "count_previous_failures/1 returns 0 for unreadable file" do
-      assert count_previous_failures("/nonexistent/path/to/file") == 0
+      assert Json.count_previous_failures("/nonexistent/path/to/file") == 0
     end
 
     test "count_previous_failures/1 returns 0 for malformed binary file" do
@@ -1555,7 +1569,7 @@ defmodule Mix.Tasks.Test.JsonTest do
       File.write!(path, "not erlang term format")
 
       try do
-        assert count_previous_failures(path) == 0
+        assert Json.count_previous_failures(path) == 0
       after
         File.rm!(path)
       end
@@ -1566,18 +1580,18 @@ defmodule Mix.Tasks.Test.JsonTest do
       File.write!(path, :erlang.term_to_binary(["test/a.exs:1"]))
 
       try do
-        assert count_previous_failures(path) == 1
+        assert Json.count_previous_failures(path) == 1
       after
         File.rm!(path)
       end
     end
 
-    test "maybe_add_hint_opt/2 adds hint when .mix_test_failures exists" do
+    test "maybe_add_hint_opt/3 adds hint when .mix_test_failures exists" do
       failures_file = Path.join(System.tmp_dir!(), "test_hint_#{System.unique_integer([:positive])}")
       File.write!(failures_file, :erlang.term_to_binary(["test/a.exs:1", "test/b.exs:2"]))
 
       try do
-        opts = maybe_add_hint_opt([], [], failures_file)
+        opts = Json.maybe_add_hint_opt([], [], failures_file)
         assert opts[:hint] =~ "2 test(s) failed previously"
         assert opts[:hint] =~ "--failed"
       after
@@ -1585,107 +1599,41 @@ defmodule Mix.Tasks.Test.JsonTest do
       end
     end
 
-    test "maybe_add_hint_opt/2 returns unchanged opts when --failed flag present" do
+    test "maybe_add_hint_opt/3 returns unchanged opts when --failed flag present" do
       failures_file = Path.join(System.tmp_dir!(), "test_hint_failed_#{System.unique_integer([:positive])}")
       File.write!(failures_file, :erlang.term_to_binary(["test/a.exs:1"]))
 
       try do
-        opts = maybe_add_hint_opt([], ["--failed"], failures_file)
+        opts = Json.maybe_add_hint_opt([], ["--failed"], failures_file)
         refute Keyword.has_key?(opts, :hint)
       after
         File.rm!(failures_file)
       end
     end
 
-    test "maybe_add_hint_opt/2 returns unchanged opts when specific test file targeted" do
+    test "maybe_add_hint_opt/3 returns unchanged opts when specific test file targeted" do
       failures_file = Path.join(System.tmp_dir!(), "test_hint_target_#{System.unique_integer([:positive])}")
       File.write!(failures_file, :erlang.term_to_binary(["test/a.exs:1"]))
 
       try do
-        opts = maybe_add_hint_opt([], ["test/specific_test.exs"], failures_file)
+        opts = Json.maybe_add_hint_opt([], ["test/specific_test.exs"], failures_file)
         refute Keyword.has_key?(opts, :hint)
       after
         File.rm!(failures_file)
       end
     end
 
-    test "maybe_add_hint_opt/2 returns unchanged opts when no failures file exists" do
-      opts = maybe_add_hint_opt([], [], "/nonexistent/path/to/failures")
+    test "maybe_add_hint_opt/3 adds no hint for an empty manifest" do
+      failures_file = Path.join(System.tmp_dir!(), "test_hint_empty_#{System.unique_integer([:positive])}")
+      File.write!(failures_file, :erlang.term_to_binary({1, %{}}))
+      on_exit(fn -> File.rm(failures_file) end)
+
+      assert Json.maybe_add_hint_opt([], [], failures_file) == []
+    end
+
+    test "maybe_add_hint_opt/3 returns unchanged opts when no failures file exists" do
+      opts = Json.maybe_add_hint_opt([], [], "/nonexistent/path/to/failures")
       refute Keyword.has_key?(opts, :hint)
-    end
-  end
-
-  # Helper functions duplicating private module logic for test isolation
-  defp test_path?(arg) do
-    String.ends_with?(arg, ".exs") or String.contains?(arg, ".exs:")
-  end
-
-  # Duplicates check_failed_usage/2 from Mix.Tasks.Test.Json with configurable failures file
-  defp check_failed_usage(opts, test_args, failures_file) do
-    with true <- File.exists?(failures_file),
-         count when count > 0 <- count_previous_failures(failures_file),
-         false <- "--failed" in test_args,
-         false <- Json.focused_run?(test_args),
-         false <- Keyword.get(opts, :no_warn, false) do
-      if Application.get_env(:ex_unit_json, :enforce_failed, false) do
-        {:error, :blocked, count}
-      else
-        {:warn, count}
-      end
-    else
-      _ -> :ok
-    end
-  end
-
-  # Synced with Mix.Tasks.Test.Json.count_previous_failures/1
-  # Handles both old format (list) and new Elixir 1.17+ format (map)
-  defp count_previous_failures(path) do
-    case File.read(path) do
-      {:ok, content} when byte_size(content) > 0 ->
-        try do
-          case :erlang.binary_to_term(content) do
-            # New format (Elixir 1.17+): {version, %{test_id => state}}
-            {_version, failures_map} when is_map(failures_map) ->
-              map_size(failures_map)
-
-            # Old format: list of test identifiers
-            failures when is_list(failures) ->
-              length(failures)
-
-            _ ->
-              0
-          end
-        rescue
-          _ -> 0
-        end
-
-      {:ok, _} ->
-        0
-
-      {:error, _} ->
-        0
-    end
-  end
-
-  # Helper for testing hint logic with configurable failures file path
-  defp maybe_add_hint_opt(opts, test_args, failures_file) do
-    has_failed_flag = "--failed" in test_args
-    has_specific_target = Enum.any?(test_args, &test_path?/1)
-
-    cond do
-      has_failed_flag ->
-        opts
-
-      has_specific_target ->
-        opts
-
-      not File.exists?(failures_file) ->
-        opts
-
-      true ->
-        count = count_previous_failures(failures_file)
-        hint = "#{count} test(s) failed previously. Use --failed to re-run only those."
-        Keyword.put(opts, :hint, hint)
     end
   end
 
@@ -1882,7 +1830,7 @@ defmodule Mix.Tasks.Test.JsonTest do
 
   # Helper to run mix test.json in the logger test app
   # This app has Logger.info calls in test_helper.exs to test --quiet suppression
-  defp run_mix_test_json_in_logger_app(args) do
+  defp run_mix_test_json_in_logger_app(args, env \\ []) do
     logger_app_dir = Path.expand("../../../test_apps/logger_app", __DIR__)
     cmd_args = ["test.json" | args]
 
@@ -1890,7 +1838,7 @@ defmodule Mix.Tasks.Test.JsonTest do
       System.cmd("mix", cmd_args,
         cd: logger_app_dir,
         stderr_to_stdout: true,
-        env: [{"MIX_ENV", "test"}, {"MIX_QUIET", "1"}]
+        env: [{"MIX_ENV", "test"}, {"MIX_QUIET", "1"} | env]
       )
 
     {output, exit_code}
@@ -1903,7 +1851,7 @@ defmodule Mix.Tasks.Test.JsonTest do
     coverage_app_dir = Path.expand("../../../test_apps/coverage_app", __DIR__)
     cmd_args = ["test.json" | args]
 
-    env = [{"MIX_ENV", "test"}]
+    env = [{"MIX_ENV", "test"} | Keyword.get(opts, :env, [])]
 
     # Use isolated build path to simulate clean build without destructive commands
     {env, temp_build_path} =
@@ -1947,7 +1895,28 @@ defmodule Mix.Tasks.Test.JsonTest do
       # But JSON should still be valid
       assert {:ok, json} = decode_json(output)
       assert json["version"] == 1
-      assert json["summary"]["passed"] == 2
+      assert json["summary"]["passed"] == 4
+    end
+
+    @tag :logger_integration
+    test "--quiet does not change what capture_log sees" do
+      # The fixture test fails if info messages get through although the project
+      # configures level: :warning, exactly as it would under mix test.
+      {output, exit_code} = run_mix_test_json_in_logger_app(["--quiet"], [{"LOGGER_APP_LEVEL", "warning"}])
+
+      assert exit_code == 0, output
+      assert {:ok, %{"summary" => %{"passed" => 4}}} = decode_json(output)
+    end
+
+    @tag :logger_integration
+    test "--quiet keeps error logs out of the JSON on stdout" do
+      # The fixture logs errors in test_helper.exs and inside a test.
+      {output, 0} = run_mix_test_json_in_logger_app(["--quiet"])
+      assert %{"summary" => %{"passed" => 4, "result" => "passed"}} = JSON.decode!(output)
+
+      {noisy, 0} = run_mix_test_json_in_logger_app([])
+      assert noisy =~ "Error message from test_helper.exs"
+      assert noisy =~ "uncaptured error"
     end
 
     @tag :logger_integration
@@ -2405,6 +2374,189 @@ defmodule Mix.Tasks.Test.JsonTest do
       # The module should have reasonable coverage (tests exercise all functions)
       assert coverage_app_module["percentage"] > 0,
              "Expected non-zero coverage for CoverageApp module"
+    end
+
+    test "ignore_modules regexes exclude matching modules and lib_support/ is not lib/" do
+      {output, 0} = run_mix_test_json_in_coverage_app(["--quiet", "--cover", "--cover-threshold", "100"], [])
+      assert {:ok, %{"coverage" => coverage}} = decode_json(output)
+
+      assert [%{"module" => "CoverageApp", "file" => "lib/coverage_app.ex"}] = coverage["modules"]
+      assert coverage["threshold_met"] == true
+      refute Map.has_key?(coverage, "unmeasured_modules")
+    end
+
+    test "ignore_modules atoms match exactly" do
+      {output, 0} =
+        run_mix_test_json_in_coverage_app(["--quiet", "--cover"], env: [{"COVERAGE_APP_IGNORE", "atom"}])
+
+      assert {:ok, %{"coverage" => coverage}} = decode_json(output)
+      assert [%{"module" => "CoverageApp.Uncovered", "percentage" => +0.0}] = coverage["modules"]
+    end
+
+    test "a threshold breach exits non-zero with --compact, an unwritable --output and --exit-status 0" do
+      for args <- [["--compact"], ["--output", "/nonexistent_directory_12345/out.json"], ["--exit-status", "0"]] do
+        {output, status} =
+          run_mix_test_json_in_coverage_app(["--quiet", "--cover", "--cover-threshold", "80" | args],
+            env: [{"COVERAGE_APP_IGNORE", "atom"}]
+          )
+
+        assert status == @cover_threshold_exit_code, output
+        assert output =~ "is below threshold 80"
+      end
+    end
+
+    test "a module that cannot be instrumented fails the threshold" do
+      {output, status} =
+        run_mix_test_json_in_coverage_app(["--quiet", "--cover", "--cover-threshold", "100"],
+          isolated_build: true,
+          env: [{"COVERAGE_APP_IGNORE", "none"}, {"COVERAGE_APP_NO_DEBUG_INFO", "1"}]
+        )
+
+      assert status == @cover_threshold_exit_code, output
+      assert output =~ "could not measure: CoverageApp.Uncovered"
+      assert {:ok, %{"coverage" => coverage}} = decode_json(output)
+      assert %{"threshold_met" => false, "unmeasured_modules" => ["CoverageApp.Uncovered"]} = coverage
+    end
+
+    @tag :tmp_dir
+    test "stripped and damaged beam files fail the threshold", %{tmp_dir: tmp_dir} do
+      env = [{"COVERAGE_APP_IGNORE", "none"}, {"MIX_BUILD_PATH", tmp_dir}]
+      args = ["--quiet", "--cover", "--cover-threshold", "100"]
+      # Builds the project; its never-called module keeps the total below 100.
+      {_, @cover_threshold_exit_code} = run_mix_test_json_in_coverage_app(args, env: env)
+
+      beam = Path.join(tmp_dir, "lib/coverage_app/ebin/Elixir.CoverageApp.Uncovered.beam")
+      strip = fn -> {:ok, _} = :beam_lib.strip(String.to_charlist(beam)) end
+      damage = fn -> File.write!(beam, "not a beam file") end
+
+      for break <- [strip, damage] do
+        break.()
+        {output, status} = run_mix_test_json_in_coverage_app(args, env: env)
+        assert status == @cover_threshold_exit_code, output
+        assert {:ok, %{"coverage" => coverage}} = decode_json(output)
+
+        # Every line that can still be measured is covered.
+        assert %{"total_percentage" => 100.0, "threshold_met" => false} = coverage
+        assert coverage["unmeasured_modules"] == ["CoverageApp.Uncovered"]
+      end
+    end
+
+    test "--cover runs consumer tests tagged coverage_unit" do
+      {test_file, cleanup} =
+        create_temp_test_file("""
+        defmodule IntegrationCoverageUnitTagTest do
+          use ExUnit.Case
+          @tag :coverage_unit
+          test "runs", do: assert(true)
+        end
+        """)
+
+      on_exit(cleanup)
+      {output, 0} = run_mix_test_json([test_file, "--quiet", "--cover"])
+      assert {:ok, %{"summary" => %{"passed" => 1, "excluded" => 0}}} = decode_json(output)
+    end
+  end
+
+  describe "temporary and manifest files" do
+    @describetag :integration
+    @describetag :tmp_dir
+
+    test "temporary files are removed on success, failure with retry, and crash", %{tmp_dir: tmp_dir} do
+      {test_file, cleanup} =
+        create_temp_test_file("""
+        defmodule IntegrationTempCleanupTest do
+          use ExUnit.Case
+          test "depends on env", do: assert(System.get_env("CLEANUP_PASS") == "1")
+        end
+        """)
+
+      on_exit(cleanup)
+
+      for {args, pass, expected} <- [{[], "1", 0}, {[], "0", 2}, {["--raise"], "0", 1}] do
+        {output, status} =
+          run_mix_test_json_with_env([test_file, "--quiet" | args], [{"TMPDIR", tmp_dir}, {"CLEANUP_PASS", pass}])
+
+        assert status == expected, output
+        assert Path.wildcard(Path.join(tmp_dir, "ex_unit_json*")) == []
+      end
+    end
+
+    test "result files live in directories only the owner can enter", %{tmp_dir: tmp_dir} do
+      # Runs once directly and once as retry, where the outer retry directory exists too.
+      {test_file, cleanup} =
+        create_temp_test_file("""
+        defmodule IntegrationPrivateDirTest do
+          use ExUnit.Case
+          test "modes" do
+            dirs = Path.wildcard(Path.join(System.fetch_env!("TMPDIR"), "ex_unit_json*"))
+            modes = Enum.map(dirs, &Bitwise.band(File.stat!(&1).mode, 0o777))
+            retry? = "--failed" in System.argv()
+            assert modes == if(retry?, do: [0o700, 0o700], else: [0o700])
+            assert retry?, "force a retry"
+          end
+        end
+        """)
+
+      on_exit(cleanup)
+      {output, status} = run_mix_test_json_with_env([test_file, "--quiet"], [{"TMPDIR", tmp_dir}])
+
+      assert status == 0, output
+      assert {:ok, %{"flaky" => [%{"failures" => [%{"message" => message}]}]}} = decode_json(output)
+      assert message =~ "force a retry"
+      assert Path.wildcard(Path.join(tmp_dir, "ex_unit_json*")) == []
+    end
+
+    test "running the task restores the Mix shell and the application env" do
+      script = "IO.inspect({:state, Mix.shell(), Application.fetch_env(:ex_unit_json, :opts)})"
+
+      {output, 0} =
+        System.cmd("mix", ["do", "test.json", "--quiet", "+", "run", "-e", script],
+          cd: Path.expand("../../../test_apps/coverage_app", __DIR__),
+          env: [{"MIX_ENV", "test"}]
+        )
+
+      assert output =~ "{:state, Mix.Shell.IO, :error}"
+    end
+
+    test "concurrent runs sharing a temporary directory keep their own results", %{tmp_dir: tmp_dir} do
+      runs =
+        for index <- 1..3 do
+          {test_file, cleanup} =
+            create_temp_test_file("""
+            defmodule IntegrationConcurrent#{index}Test do
+              use ExUnit.Case
+              test "run #{index}", do: assert(true)
+            end
+            """)
+
+          on_exit(cleanup)
+
+          Task.async(fn ->
+            run_mix_test_json_with_env([test_file, "--quiet", "--all", "--no-retry"], [{"TMPDIR", tmp_dir}])
+          end)
+        end
+
+      names =
+        for {output, status} <- Task.await_many(runs, 60_000) do
+          assert status == 0, output
+          assert {:ok, %{"tests" => [%{"name" => name}]}} = decode_json(output)
+          name
+        end
+
+      assert names == ["test run 1", "test run 2", "test run 3"]
+      assert Path.wildcard(Path.join(tmp_dir, "ex_unit_json*")) == []
+    end
+
+    test "the hint reads the manifest from MIX_BUILD_PATH", %{tmp_dir: tmp_dir} do
+      manifest_dir = Path.join(tmp_dir, "lib/coverage_app/.mix")
+      File.mkdir_p!(manifest_dir)
+      failures = %{{CoverageAppTest, :"test gone"} => "test/gone_test.exs"}
+      File.write!(Path.join(manifest_dir, ".mix_test_failures"), :erlang.term_to_binary({1, failures}))
+
+      {output, 0} =
+        run_mix_test_json_in_coverage_app(["--quiet", "--no-retry"], env: [{"MIX_BUILD_PATH", tmp_dir}])
+
+      assert {:ok, %{"hint" => "1 test(s) failed previously" <> _}} = decode_json(output)
     end
   end
 end

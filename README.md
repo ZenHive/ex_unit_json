@@ -101,7 +101,23 @@ mix test.json --quiet --cover
 mix test.json --quiet --cover --cover-threshold 80
 ```
 
-Coverage output includes total percentage, per-module breakdown, and uncovered line numbers. Coverage cannot be combined with `--compact` (a warning is printed and coverage data is omitted). See [full documentation](https://hexdocs.pm/ex_unit_json) for schema details.
+Coverage output includes total percentage, per-module breakdown, and uncovered line numbers. Coverage data cannot be included in `--compact` output (a warning is printed and the data is omitted), but `--cover-threshold` is still enforced. See [full documentation](https://hexdocs.pm/ex_unit_json) for schema details.
+
+Project modules that could not be instrumented or analysed, or whose source file is unknown, are listed under `coverage.unmeasured_modules`; `--cover-threshold` fails until they are measurable or ignored.
+
+Exclude modules from the report and the totals with Mix's own `ignore_modules` setting. Atoms match one module exactly; regexes are matched against `inspect(module)`:
+
+```elixir
+# mix.exs
+def project do
+  [
+    # ...
+    test_coverage: [ignore_modules: [MyApp.Repo, ~r/^MyAppWeb\./]]
+  ]
+end
+```
+
+`--cover` is not supported from an umbrella root: the task exits with an error before running any tests. Run it from inside a child app that depends on `:ex_unit_json` instead (`cd apps/my_app && mix test.json --cover`).
 
 ### Message Tracing (Flight Recorder)
 

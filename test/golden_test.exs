@@ -272,6 +272,84 @@ defmodule ExUnitJSON.GoldenTest do
       end
     end
 
+    test "stdout is exactly one document, with and without --quiet" do
+      for args <- [[], ["--quiet"]] do
+        {output, 0} = run_umbrella(args)
+        json = JSON.decode!(output)
+        assert json["summary"]["total"] == 5
+        assert json["tests"] == []
+      end
+    end
+
+    test "--compact emits a single summary including module failures" do
+      {output, status} = run_umbrella(["--compact", "--all"], [{"UMBRELLA_FAILURES", "1"}])
+      assert status != 0
+
+      lines = output |> String.split("\n", trim: true) |> Enum.map(&JSON.decode!/1)
+      {tests, [last]} = Enum.split(lines, -1)
+
+      assert length(tests) == 7
+      assert %{"total" => 7, "passed" => 5, "failed" => 1, "invalid" => 1, "result" => "failed"} = last["summary"]
+      assert [%{"n" => "AppBSetupTest", "s" => "failed", "e" => error}] = last["module_failures"]
+      assert error =~ "app_b setup failure"
+    end
+
+    test "tests are ordered by file across apps" do
+      {output, _status} = run_umbrella(["--all"], [{"UMBRELLA_FAILURES", "1"}])
+      keys = for test <- JSON.decode!(output)["tests"], do: {test["file"], test["line"]}
+
+      # app_b runs last, but its a_failures_test.exs sorts first.
+      assert [{"test/a_failures_test.exs", _} | _] = keys
+      assert keys == Enum.sort(keys)
+    end
+
+    test "a relative --output is resolved once and does not accumulate across runs" do
+      name = "umbrella_relative_#{System.unique_integer([:positive])}.json"
+      path = Path.join(@umbrella_dir, name)
+      on_exit(fn -> File.rm(path) end)
+
+      for _ <- 1..2 do
+        assert {"", 0} = run_umbrella(["--output", name])
+        assert %{"total" => 5} = JSON.decode!(File.read!(path))["summary"]
+      end
+
+      assert Path.wildcard(Path.join(@umbrella_dir, "apps/*/#{name}")) == []
+    end
+
+    test "--cover is rejected before any test runs" do
+      {output, status} =
+        System.cmd("mix", ["test.json", "--cover"],
+          cd: @umbrella_dir,
+          stderr_to_stdout: true,
+          env: [{"MIX_ENV", "test"}]
+        )
+
+      assert status != 0
+      assert output =~ "not supported from an umbrella root"
+      refute output =~ ~s("summary")
+    end
+
+    @tag :tmp_dir
+    test "children that still have to be compiled do not break the run", %{tmp_dir: tmp_dir} do
+      for {args, index} <- Enum.with_index([[], ["--quiet"]]) do
+        env = [{"MIX_ENV", "test"}, {"MIX_BUILD_PATH", Path.join(tmp_dir, "build#{index}")}]
+        # Mix has to build ex_unit_json before the task exists; app_a and app_b stay uncompiled.
+        {_, 0} = System.cmd("mix", ["deps.compile", "ex_unit_json"], cd: @umbrella_dir, stderr_to_stdout: true, env: env)
+        assert Path.wildcard(Path.join(tmp_dir, "build#{index}/lib/app_*/ebin/*.beam")) == []
+
+        assert {output, 0} = System.cmd("mix", ["test.json" | args], cd: @umbrella_dir, env: env)
+        assert %{"total" => 5, "result" => "passed"} = JSON.decode!(output)["summary"]
+      end
+    end
+
+    # Returns stdout only, which must not contain anything but the results.
+    defp run_umbrella(args, env \\ []) do
+      opts = [cd: @umbrella_dir, stderr_to_stdout: true, env: [{"MIX_ENV", "test"}]]
+      {_, 0} = System.cmd("mix", ["compile"], opts)
+
+      System.cmd("mix", ["test.json" | args], cd: @umbrella_dir, env: [{"MIX_ENV", "test"} | env])
+    end
+
     test "umbrella summary counts are correct" do
       output_file = Path.join(System.tmp_dir!(), "umbrella_summary_#{System.unique_integer([:positive])}.json")
 

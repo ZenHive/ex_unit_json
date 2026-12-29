@@ -565,7 +565,7 @@ defmodule ExUnitJSON.FormatterTest do
       output_file = Path.join(System.tmp_dir!(), "merge_test_#{:rand.uniform(100_000)}.json")
 
       # Simulate first app's suite writing to the file
-      Application.put_env(:ex_unit_json, :opts, output: output_file, failures_only: false)
+      Application.put_env(:ex_unit_json, :opts, output: output_file, merge_output: true, failures_only: false)
       {:ok, pid1} = Formatter.start_link()
 
       GenServer.cast(pid1, {:suite_started, seed: 100})
@@ -576,7 +576,7 @@ defmodule ExUnitJSON.FormatterTest do
       GenServer.stop(pid1)
 
       # Simulate second app's suite writing to the same file
-      Application.put_env(:ex_unit_json, :opts, output: output_file, failures_only: false)
+      Application.put_env(:ex_unit_json, :opts, output: output_file, merge_output: true, failures_only: false)
       {:ok, pid2} = Formatter.start_link()
 
       GenServer.cast(pid2, {:suite_started, seed: 200})
@@ -606,7 +606,7 @@ defmodule ExUnitJSON.FormatterTest do
       output_file = Path.join(System.tmp_dir!(), "merge_fail_#{:rand.uniform(100_000)}.json")
 
       # First app: passing
-      Application.put_env(:ex_unit_json, :opts, output: output_file, failures_only: false)
+      Application.put_env(:ex_unit_json, :opts, output: output_file, merge_output: true, failures_only: false)
       {:ok, pid1} = Formatter.start_link()
       GenServer.cast(pid1, {:suite_started, seed: 1})
       GenServer.cast(pid1, {:test_finished, build_test(name: :passing, state: nil)})
@@ -616,7 +616,7 @@ defmodule ExUnitJSON.FormatterTest do
 
       # Second app: has a failure
       error = %RuntimeError{message: "boom"}
-      Application.put_env(:ex_unit_json, :opts, output: output_file, failures_only: false)
+      Application.put_env(:ex_unit_json, :opts, output: output_file, merge_output: true, failures_only: false)
       {:ok, pid2} = Formatter.start_link()
       GenServer.cast(pid2, {:suite_started, seed: 2})
       GenServer.cast(pid2, {:test_finished, build_test(name: :failing, state: {:failed, [{:error, error, []}]})})
@@ -640,7 +640,7 @@ defmodule ExUnitJSON.FormatterTest do
       error = %RuntimeError{message: "boom"}
 
       # First app: one failure (already capped to first failure by its own run)
-      Application.put_env(:ex_unit_json, :opts, output: output_file, first_failure: true)
+      Application.put_env(:ex_unit_json, :opts, output: output_file, merge_output: true, first_failure: true)
       {:ok, pid1} = Formatter.start_link()
       GenServer.cast(pid1, {:suite_started, seed: 1})
       GenServer.cast(pid1, {:test_finished, build_test(name: :app_a_fail, state: {:failed, [{:error, error, []}]})})
@@ -649,7 +649,7 @@ defmodule ExUnitJSON.FormatterTest do
       GenServer.stop(pid1)
 
       # Second app: another failure
-      Application.put_env(:ex_unit_json, :opts, output: output_file, first_failure: true)
+      Application.put_env(:ex_unit_json, :opts, output: output_file, merge_output: true, first_failure: true)
       {:ok, pid2} = Formatter.start_link()
       GenServer.cast(pid2, {:suite_started, seed: 2})
       GenServer.cast(pid2, {:test_finished, build_test(name: :app_b_fail, state: {:failed, [{:error, error, []}]})})
@@ -667,35 +667,51 @@ defmodule ExUnitJSON.FormatterTest do
       File.rm!(output_file)
     end
 
-    test "umbrella merge with compact output concatenates JSONL instead of crashing" do
-      output_file = Path.join(System.tmp_dir!(), "merge_compact_#{:rand.uniform(100_000)}.jsonl")
+    test "umbrella merge keeps an empty tests array and a truncated flag" do
+      output_file = Path.join(System.tmp_dir!(), "merge_empty_#{System.unique_integer([:positive])}.json")
+      on_exit(fn -> File.rm(output_file) end)
+      opts = [output: output_file, merge_output: true]
 
-      # First app writes JSONL
-      Application.put_env(:ex_unit_json, :opts, output: output_file, compact: true, failures_only: false)
-      {:ok, pid1} = Formatter.start_link()
-      GenServer.cast(pid1, {:suite_started, seed: 1})
-      GenServer.cast(pid1, {:test_finished, build_test(name: :app_a_test, state: nil)})
-      GenServer.cast(pid1, {:suite_finished, %{async: 0, sync: 100}})
-      GenServer.call(pid1, :get_state)
-      GenServer.stop(pid1)
+      run_suite(opts, [build_test(name: :app_a, state: nil)], [:max_failures_reached])
+      run_suite(opts, [build_test(name: :app_b, state: nil)])
 
-      # Second app appends its JSONL — previously crashed on :json.decode of JSONL
-      Application.put_env(:ex_unit_json, :opts, output: output_file, compact: true, failures_only: false)
-      {:ok, pid2} = Formatter.start_link()
-      GenServer.cast(pid2, {:suite_started, seed: 2})
-      GenServer.cast(pid2, {:test_finished, build_test(name: :app_b_test, state: nil)})
-      GenServer.cast(pid2, {:suite_finished, %{async: 0, sync: 200}})
-      GenServer.call(pid2, :get_state)
-      GenServer.stop(pid2)
+      json = output_file |> File.read!() |> JSON.decode!()
+      assert json["tests"] == []
+      assert %{"total" => 2, "truncated" => true, "result" => "failed"} = json["summary"]
+    end
 
-      {:ok, content} = File.read(output_file)
-      lines = String.split(content, "\n", trim: true)
+    test "parameterized variants are ordered independently of completion order" do
+      output_file = Path.join(System.tmp_dir!(), "params_#{System.unique_integer([:positive])}.json")
+      on_exit(fn -> File.rm(output_file) end)
+      variants = for n <- 1..5, do: %{build_test(name: :variant, state: nil) | parameters: %{n: n}}
 
-      # 2 test lines + 2 summary lines (one per app), every line valid JSON
-      assert length(lines) == 4
-      Enum.each(lines, fn line -> assert is_map(:json.decode(line)) end)
+      ids = fn runs, opts ->
+        File.rm(output_file)
+        Enum.each(runs, &run_suite([output: output_file, failures_only: false] ++ opts, &1))
+        Enum.map(JSON.decode!(File.read!(output_file))["tests"], & &1["parameter_id"])
+      end
 
-      File.rm!(output_file)
+      expected = ids.([variants], [])
+      assert length(Enum.uniq(expected)) == 5
+      assert ids.([Enum.reverse(variants)], []) == expected
+
+      {first, second} = Enum.split(variants, 2)
+      assert ids.([first, second], merge_output: true) == expected
+      assert ids.([second, first], merge_output: true) == expected
+    end
+
+    test "a second programmatic run overwrites the previous output" do
+      output_file = Path.join(System.tmp_dir!(), "programmatic_#{System.unique_integer([:positive])}.json")
+      on_exit(fn -> File.rm(output_file) end)
+      error = %RuntimeError{message: "boom"}
+
+      run_suite([output: output_file], [build_test(name: :fails, state: {:failed, [{:error, error, []}]})])
+      assert %{"summary" => %{"result" => "failed"}} = output_file |> File.read!() |> JSON.decode!()
+
+      run_suite([output: output_file], [build_test(name: :passes, state: nil)])
+      json = output_file |> File.read!() |> JSON.decode!()
+      assert %{"result" => "passed", "total" => 1, "failed" => 0} = json["summary"]
+      assert json["tests"] == []
     end
 
     test "umbrella merge re-sorts error_groups by count descending" do
@@ -704,7 +720,7 @@ defmodule ExUnitJSON.FormatterTest do
       error_b = %RuntimeError{message: "common error"}
 
       # First app: one failure with the rare error
-      Application.put_env(:ex_unit_json, :opts, output: output_file, group_by_error: true)
+      Application.put_env(:ex_unit_json, :opts, output: output_file, merge_output: true, group_by_error: true)
       {:ok, pid1} = Formatter.start_link()
       GenServer.cast(pid1, {:suite_started, seed: 1})
       GenServer.cast(pid1, {:test_finished, build_test(name: :a1, state: {:failed, [{:error, error_a, []}]})})
@@ -713,7 +729,7 @@ defmodule ExUnitJSON.FormatterTest do
       GenServer.stop(pid1)
 
       # Second app: two failures with the common error — its group must sort first
-      Application.put_env(:ex_unit_json, :opts, output: output_file, group_by_error: true)
+      Application.put_env(:ex_unit_json, :opts, output: output_file, merge_output: true, group_by_error: true)
       {:ok, pid2} = Formatter.start_link()
       GenServer.cast(pid2, {:suite_started, seed: 2})
       GenServer.cast(pid2, {:test_finished, build_test(name: :b1, state: {:failed, [{:error, error_b, []}]})})
@@ -889,20 +905,32 @@ defmodule ExUnitJSON.FormatterTest do
     end
   end
 
-  describe "terminate/2" do
-    test "terminate callback returns :ok" do
-      Application.put_env(:ex_unit_json, :opts, [])
-      {:ok, pid} = Formatter.start_link()
+  defp run_suite(opts, tests, events \\ []) do
+    Application.put_env(:ex_unit_json, :opts, opts)
+    {:ok, pid} = Formatter.start_link()
+    GenServer.cast(pid, {:suite_started, seed: 1})
+    Enum.each(tests, &GenServer.cast(pid, {:test_finished, &1}))
+    Enum.each(events, &GenServer.cast(pid, &1))
+    GenServer.cast(pid, {:suite_finished, %{async: 0, sync: 100}})
+    GenServer.stop(pid)
+  end
 
-      # Add some state
-      GenServer.cast(pid, {:suite_started, seed: 123})
-      GenServer.cast(pid, {:test_finished, build_test(name: :t1, state: nil)})
+  describe "quiet mode" do
+    test "leaves the global Logger level alone" do
+      level = Logger.level()
+      {:ok, handler} = :logger.get_handler_config(:default)
 
-      # Stop the GenServer (calls terminate/2)
-      :ok = GenServer.stop(pid)
+      on_exit(fn ->
+        Logger.configure(level: level)
+        :logger.set_handler_config(:default, :level, handler.level)
+      end)
 
-      # Verify the process is stopped
-      refute Process.alive?(pid)
+      Logger.configure(level: :warning)
+
+      run_suite([quiet: true, output: "/dev/null"], [])
+
+      assert Logger.level() == :warning
+      assert {:ok, %{level: :none}} = :logger.get_handler_config(:default)
     end
   end
 

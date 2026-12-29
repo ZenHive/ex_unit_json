@@ -32,7 +32,7 @@ defmodule ExUnitJSON.Coverage do
   @doc """
   Starts cover instrumentation for local modules.
 
-  Compiles all modules in the project for coverage analysis.
+  Compiles all modules of the current (non-umbrella) project for coverage analysis.
   Uses `:cover.local_only/0` to avoid distributed coverage.
 
   Returns `:ok` on success, `{:error, reason}` on failure.
@@ -68,11 +68,11 @@ defmodule ExUnitJSON.Coverage do
   Collects coverage data from instrumented modules.
 
   Returns a map with coverage statistics suitable for JSON output.
-  Accepts an optional list of module names to ignore.
 
-  ## Options
+  ## Ignoring modules
 
-    * `ignore_modules` - List of modules to exclude from coverage report
+  `ignore_modules` follows Mix's `test_coverage: [ignore_modules: ...]`: atoms
+  match one module exactly, regexes are matched against `inspect(module)`.
 
   ## Return Value
 
@@ -90,22 +90,20 @@ defmodule ExUnitJSON.Coverage do
         ]
       }
 
+  Project modules that could not be instrumented or analysed, or whose beam file
+  does not name its source, are listed under `"unmeasured_modules"` (omitted when empty), so incomplete data is never
+  mistaken for full coverage. For the same reason a run without any measured
+  line reports `0.0` percent.
   """
-  @spec collect(ignore_modules :: [module()]) :: map()
+  @spec collect(ignore_modules :: [module() | Regex.t()]) :: map()
   def collect(ignore_modules \\ []) do
-    modules = :cover.modules()
+    results =
+      for {module, file} <- project_modules(), not ignored?(module, ignore_modules) do
+        {module, collect_module_coverage(module, file)}
+      end
 
-    # Filter out ignored modules and non-project modules
-    project_modules =
-      modules
-      |> Enum.reject(&(&1 in ignore_modules))
-      |> Enum.filter(&project_module?/1)
-
-    module_data =
-      project_modules
-      |> Enum.map(&collect_module_coverage/1)
-      |> Enum.reject(&is_nil/1)
-      |> Enum.sort_by(& &1["module"])
+    module_data = for {_module, {:ok, data}} <- results, do: data
+    unmeasured = for {module, :error} <- results, do: inspect(module)
 
     # Calculate totals
     {total_covered, total_lines} =
@@ -118,15 +116,17 @@ defmodule ExUnitJSON.Coverage do
       if total_lines > 0 do
         Float.round(total_covered / total_lines * 100, 2)
       else
-        100.0
+        0.0
       end
 
-    %{
+    coverage = %{
       "total_percentage" => total_percentage,
       "total_lines" => total_lines,
       "covered_lines" => total_covered,
-      "modules" => module_data
+      "modules" => Enum.sort_by(module_data, & &1["module"])
     }
+
+    if unmeasured == [], do: coverage, else: Map.put(coverage, "unmeasured_modules", Enum.sort(unmeasured))
   end
 
   @doc """
@@ -174,18 +174,8 @@ defmodule ExUnitJSON.Coverage do
   # Compiles all project modules for coverage
   @spec compile_project_modules() :: :ok | {:error, term()}
   defp compile_project_modules do
-    # Get compile paths from Mix
-    compile_path = Mix.Project.compile_path()
-
-    # Find all .beam files
-    beam_files =
-      compile_path
-      |> Path.join("*.beam")
-      |> Path.wildcard()
-
-    # Compile each module for coverage
     # Pass the beam file path directly (not module atom) so :cover can find it
-    results = Enum.map(beam_files, &:cover.compile_beam(String.to_charlist(&1)))
+    results = Enum.map(beam_files(), &instrument/1)
 
     # Check for errors
     errors = Enum.filter(results, &match?({:error, _}, &1))
@@ -197,44 +187,62 @@ defmodule ExUnitJSON.Coverage do
     end
   end
 
-  @doc false
-  # Checks if a module belongs to the current project
-  @spec project_module?(module()) :: boolean()
-  defp project_module?(module) do
-    case get_module_source(module) do
-      nil ->
-        false
-
-      source_path ->
-        # Check if source is under lib/ directory of current project
-        project_root = File.cwd!()
-        lib_path = Path.join(project_root, "lib")
-        String.starts_with?(source_path, lib_path)
+  # :cover crashes on files that are not valid beam files, so check first.
+  defp instrument(beam) do
+    case :beam_lib.info(beam) do
+      {:error, :beam_lib, reason} -> {:error, reason}
+      _info -> :cover.compile_beam(beam)
     end
   end
 
-  @doc false
-  # Gets the source file path for a module
-  @spec get_module_source(module()) :: String.t() | nil
-  defp get_module_source(module) do
-    case module.module_info(:compile) do
-      compile_info when is_list(compile_info) ->
-        case Keyword.get(compile_info, :source) do
-          nil -> nil
-          source when is_list(source) -> List.to_string(source)
-          source when is_binary(source) -> source
-        end
+  defp beam_files do
+    Mix.Project.compile_path()
+    |> Path.join("*.beam")
+    |> Path.wildcard()
+    |> Enum.map(&String.to_charlist/1)
+  end
+
+  # Modules compiled from the project's lib/ directory with their relative source,
+  # or nil when the beam file does not tell where it came from.
+  # Read from the beam files rather than from :cover, which does not know about
+  # modules it failed to instrument.
+  defp project_modules do
+    root = File.cwd!()
+    lib_path = Path.join(root, "lib") <> "/"
+
+    for beam <- beam_files(),
+        {module, source} = read_source(beam),
+        is_nil(source) or String.starts_with?(source, lib_path) do
+      {module, source && Path.relative_to(source, root)}
     end
-  rescue
-    # Module might not be loaded or might not have module_info
-    ArgumentError -> nil
-    UndefinedFunctionError -> nil
+  end
+
+  # sobelow_skip ["DOS.StringToAtom"]
+  defp read_source(beam) do
+    case :beam_lib.chunks(beam, [:compile_info]) do
+      {:ok, {module, [compile_info: info]}} ->
+        {module, info[:source] && to_string(info[:source])}
+
+      # Stripped or damaged beam files
+      {:error, :beam_lib, _reason} ->
+        {beam |> Path.basename(".beam") |> String.to_atom(), nil}
+    end
+  end
+
+  # Same semantics as Mix's own coverage tool.
+  defp ignored?(module, ignores) do
+    Enum.any?(ignores, fn
+      %Regex{} = regex -> Regex.match?(regex, inspect(module))
+      ignored -> module == ignored
+    end)
   end
 
   @doc false
   # Collects coverage data for a single module
-  @spec collect_module_coverage(module()) :: map() | nil
-  defp collect_module_coverage(module) do
+  @spec collect_module_coverage(module(), String.t() | nil) :: {:ok, map()} | :error
+  defp collect_module_coverage(_module, nil), do: :error
+
+  defp collect_module_coverage(module, file) do
     case :cover.analyse(module, :coverage, :line) do
       {:ok, line_data} ->
         # line_data is [{Module, Line}, {Covered, NotCovered}]
@@ -258,19 +266,17 @@ defmodule ExUnitJSON.Coverage do
             100.0
           end
 
-        source_file = get_module_source(module)
-        relative_file = make_relative_path(source_file)
-
-        %{
-          "module" => inspect(module),
-          "file" => relative_file,
-          "percentage" => percentage,
-          "covered_lines" => covered_count,
-          "uncovered_lines" => uncovered_lines
-        }
+        {:ok,
+         %{
+           "module" => inspect(module),
+           "file" => file,
+           "percentage" => percentage,
+           "covered_lines" => covered_count,
+           "uncovered_lines" => uncovered_lines
+         }}
 
       {:error, _reason} ->
-        nil
+        :error
     end
   end
 
@@ -290,21 +296,6 @@ defmodule ExUnitJSON.Coverage do
         # Line was never executed but also not counted as uncovered
         # This can happen with certain constructs - count as covered
         {covered + 1, uncovered}
-    end
-  end
-
-  @doc false
-  # Makes an absolute path relative to the project root
-  @spec make_relative_path(String.t() | nil) :: String.t() | nil
-  defp make_relative_path(nil), do: nil
-
-  defp make_relative_path(source_file) do
-    project_root = File.cwd!()
-
-    if String.starts_with?(source_file, project_root) do
-      String.replace_prefix(source_file, project_root <> "/", "")
-    else
-      source_file
     end
   end
 end

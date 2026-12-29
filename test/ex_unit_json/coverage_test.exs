@@ -6,7 +6,7 @@ defmodule ExUnitJSON.CoverageTest do
   # Coverage tests must run synchronously since :cover is global state.
   # These tests conflict with coverage collection when using --cover flag.
   #
-  # When --cover is used, mix test.json automatically excludes this tag.
+  # Coverage runs of this repo (mix ci, CI) pass --exclude coverage_unit explicitly.
   # With default behavior (no --cover), these tests run normally.
   @moduletag :coverage_unit
 
@@ -63,6 +63,24 @@ defmodule ExUnitJSON.CoverageTest do
       # Verify the ignored module is not in the filtered result
       module_names = Enum.map(result_filtered["modules"], & &1["module"])
       refute "ExUnitJSON.Coverage" in module_names
+    end
+
+    test "regexes in ignore_modules match the inspected module name, atoms match exactly" do
+      Coverage.start()
+      names = fn ignores -> Enum.map(Coverage.collect(ignores)["modules"], & &1["module"]) end
+
+      by_regex = names.([~r/^ExUnitJSON\.Trace/])
+      assert "ExUnitJSON.Formatter" in by_regex
+      refute Enum.any?(by_regex, &String.starts_with?(&1, "ExUnitJSON.Trace"))
+
+      by_atom = names.([ExUnitJSON.Trace])
+      refute "ExUnitJSON.Trace" in by_atom
+      assert "ExUnitJSON.Trace.Store" in by_atom
+    end
+
+    test "nothing measured is not reported as full coverage" do
+      Coverage.start()
+      assert %{"total_lines" => 0, "total_percentage" => +0.0} = Coverage.collect([~r/./])
     end
 
     test "module data has expected fields" do

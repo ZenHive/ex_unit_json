@@ -59,20 +59,11 @@ defmodule ExUnitJSON.Formatter do
     config_opts = Config.get_opts()
     merged_opts = Keyword.merge(config_opts, opts)
 
-    # Apply --quiet Logger suppression here (after app config loads)
-    # to ensure it takes effect after config/test.exs is evaluated.
-    #
-    # The Mix task sets Application.put_env(:logger, :level, :error) to suppress
-    # Logger output from test_helper.exs. But that global level breaks capture_log
-    # in tests. Now that test_helper.exs has run, we reset the global level to :debug
-    # and set only the HANDLER level to :error. This way:
-    # - Console output is suppressed (handler level :error)
-    # - capture_log works (global level :debug allows messages to reach handlers)
+    # The Mix task already configures a quiet console handler, but test_helper.exs
+    # or runtime config may have replaced it since. Only the handler is touched:
+    # the global level also decides what capture_log sees in tests.
     if Keyword.get(merged_opts, :quiet, false) do
-      # Reset global level so capture_log works in tests
-      Logger.configure(level: :debug)
-      # Suppress console output via handler level
-      :logger.set_handler_config(:default, :level, :error)
+      :logger.set_handler_config(:default, :level, :none)
     end
 
     # Owns the cross-process handoff store for @tag trace_messages. Idempotent —
@@ -137,40 +128,29 @@ defmodule ExUnitJSON.Formatter do
   def handle_cast(_event, state), do: {:noreply, state}
 
   @doc false
-  @spec write_empty(keyword(), non_neg_integer()) :: :ok
-  def write_empty(opts, status) do
-    summary = build_summary([], %{}, opts)
-    result = if status == 0, do: "passed", else: "failed"
-    emit(%__MODULE__{opts: opts, seed: ExUnit.configuration()[:seed]}, [], %{summary | result: result})
+  # Writes the document of a run in which no suite was started.
+  @spec write_empty(keyword()) :: :ok
+  def write_empty(opts) do
+    emit(%__MODULE__{opts: opts, seed: ExUnit.configuration()[:seed]}, [], build_summary([], %{}, opts))
   end
 
-  defp emit(state, tests, summary) do
+  defp emit(%{opts: opts} = state, tests, summary) do
+    json = state |> build_document(tests, summary) |> JSON.encode!()
+
     output =
-      if Config.compact?() do
-        filtered_tests = Filters.filter_tests(tests, state.opts)
-        CompactOutput.build_compact_output(filtered_tests, summary, state.opts)
-      else
-        document = build_document(state, tests, summary)
-        JSON.encode_to_iodata!(document)
+      cond do
+        opts[:merge_output] -> merge_into_file(json, opts)
+        opts[:compact] -> json |> JSON.decode!() |> CompactOutput.build_compact_output()
+        true -> json
       end
 
-    write_output(output, state.opts[:output])
+    write_output(output, opts[:output])
   end
 
   # For testing: allow synchronous state retrieval
   @impl GenServer
   def handle_call(:get_state, _from, state) do
     {:reply, state, state}
-  end
-
-  @doc false
-  # OTP callback for process termination. Currently a no-op since:
-  # - File writes happen synchronously in suite_finished (already complete)
-  # - No external resources (ports, sockets) need cleanup
-  # Kept for OTP compliance and future extensibility (e.g., flushing buffers).
-  @impl GenServer
-  def terminate(_reason, _state) do
-    :ok
   end
 
   # Private helpers
@@ -219,8 +199,8 @@ defmodule ExUnitJSON.Formatter do
   defp put_parameter_id(entry, _), do: entry
 
   @doc false
-  # Writes output to stdout or file. Handles file write errors gracefully
-  # with a clear error message rather than crashing the GenServer.
+  # Writes output to stdout or file. A failed file write is reported on stderr and
+  # turns an otherwise successful exit status into a failure.
   @spec write_output(iodata(), String.t() | nil) :: :ok
   def write_output(output, nil) do
     IO.write(output)
@@ -228,20 +208,8 @@ defmodule ExUnitJSON.Formatter do
 
   # sobelow_skip ["Traversal.FileModule"]
   # Safe: path comes from CLI --output flag, controlled by user running the command.
-  # In umbrella projects, multiple apps write to the same file within one task run.
-  # The task clears the file at the start, so any existing content is from an earlier
-  # app in this run. Merge results instead of overwriting.
   def write_output(output, path) when is_binary(path) do
-    final_output =
-      case File.read(path) do
-        {:ok, existing} when byte_size(existing) > 0 ->
-          merge_existing_output(existing, output)
-
-        _ ->
-          output
-      end
-
-    case File.write(path, final_output) do
+    case File.write(path, output) do
       :ok ->
         :ok
 
@@ -251,54 +219,53 @@ defmodule ExUnitJSON.Formatter do
         Reason: #{:file.format_error(reason)}
         """)
 
-        :ok
+        System.at_exit(&fail_successful_exit/1)
     end
   end
 
-  @doc false
-  # Merges this app's output with an earlier umbrella app's output already in the
-  # file. Compact (JSONL) output is line-oriented, so concatenation IS the merge;
-  # decoding it as a single JSON document would crash.
-  @spec merge_existing_output(binary(), iodata()) :: iodata()
-  defp merge_existing_output(existing, output) do
-    if Config.compact?() do
-      [existing, output]
+  defp fail_successful_exit(0), do: exit({:shutdown, 1})
+  defp fail_successful_exit(_status), do: :ok
+
+  # Umbrella children run one after another in the same VM and share one buffer.
+  # sobelow_skip ["Traversal.FileModule"]
+  defp merge_into_file(json, opts) do
+    if File.exists?(opts[:output]) do
+      existing = opts[:output] |> File.read!() |> JSON.decode!()
+      existing |> merge_documents(JSON.decode!(json), opts) |> JSON.encode_to_iodata!()
     else
-      existing_doc = JSON.decode!(existing)
-      new_doc = output |> IO.iodata_to_binary() |> JSON.decode!()
-      JSON.encode_to_iodata!(merge_documents(existing_doc, new_doc))
+      json
     end
   end
 
   @doc false
   # Merges two JSON result documents (from separate umbrella app runs).
-  # Concatenates test arrays, sums summary counts, keeps latest seed and hint.
-  @spec merge_documents(map(), map()) :: map()
-  defp merge_documents(existing, new) do
+  # Combines and re-sorts test arrays, sums summary counts, keeps latest seed and hint.
+  @spec merge_documents(map(), map(), keyword()) :: map()
+  defp merge_documents(existing, new, opts) do
     %{
       "version" => Map.get(new, "version", 1),
       "seed" => Map.get(new, "seed"),
       "summary" => merge_summaries(Map.get(existing, "summary", %{}), Map.get(new, "summary", %{}))
     }
-    |> merge_tests(existing, new)
+    |> merge_tests(existing, new, opts)
     |> merge_module_failures(existing, new)
     |> merge_error_groups(existing, new)
     |> merge_hint(existing, new)
   end
 
-  @spec merge_tests(map(), map(), map()) :: map()
-  defp merge_tests(doc, existing, new) do
-    merged = Map.get(existing, "tests", []) ++ Map.get(new, "tests", [])
+  # Without "tests" in either document this is a --summary-only run.
+  @spec merge_tests(map(), map(), map(), keyword()) :: map()
+  defp merge_tests(doc, %{"tests" => existing}, %{"tests" => new}, opts) do
+    # File paths are relative to each app, so they can collide across apps.
+    merged =
+      Enum.sort_by(existing ++ new, &{&1["file"], &1["line"], &1["name"], &1["module"], &1["parameter_id"] || ""})
 
     # Each app's output is already filtered, so --first-failure would otherwise
     # yield one failure per app; the cap must hold across the merged document.
-    merged = if Config.first_failure?(), do: Enum.take(merged, 1), else: merged
-
-    case merged do
-      [] -> doc
-      tests -> Map.put(doc, "tests", tests)
-    end
+    Map.put(doc, "tests", if(opts[:first_failure], do: Enum.take(merged, 1), else: merged))
   end
+
+  defp merge_tests(doc, _existing, _new, _opts), do: doc
 
   @spec merge_module_failures(map(), map(), map()) :: map()
   defp merge_module_failures(doc, existing, new) do
@@ -357,6 +324,8 @@ defmodule ExUnitJSON.Formatter do
       "duration_us" => Map.get(a, "duration_us", 0) + Map.get(b, "duration_us", 0),
       "result" => merge_result(Map.get(a, "result", "passed"), Map.get(b, "result", "passed"))
     }
+
+    base = if a["truncated"] || b["truncated"], do: Map.put(base, "truncated", true), else: base
 
     case Map.get(a, "filtered", 0) + Map.get(b, "filtered", 0) do
       0 -> base
@@ -505,9 +474,9 @@ defmodule ExUnitJSON.Formatter do
   defp extract_duration(_), do: 0
 
   @doc false
-  # Sorts tests deterministically by file, line, name
+  # Sorts tests deterministically by file, line, name and parameter variant
   @spec sort_tests([map()]) :: [map()]
   defp sort_tests(tests) do
-    Enum.sort_by(tests, fn t -> {t.file, t.line, t.name} end)
+    Enum.sort_by(tests, fn t -> {t.file, t.line, t.name, t[:parameter_id] || ""} end)
   end
 end

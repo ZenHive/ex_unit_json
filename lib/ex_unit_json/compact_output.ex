@@ -14,103 +14,51 @@ defmodule ExUnitJSON.CompactOutput do
   - `e` - Error message first line (only for failed tests)
   - `x` - Filtered flag (only when true)
 
-  The last line is a summary object: `{"summary": {...}}`
+  The last line is a summary object: `{"summary": {...}}`. When a module failed
+  as a whole (e.g. in `setup_all`), it also has a `module_failures` list whose
+  entries use the same `f` (without line), `n`, `s` and `e` keys.
   """
 
-  alias ExUnitJSON.Filters
-
-  @typedoc "A JSON-encoded test result map"
-  @type encoded_test :: map()
-
-  @typedoc "Summary statistics map"
-  @type summary :: map()
-
   @doc """
-  Builds compact JSONL output from tests and summary.
+  Renders a decoded result document as compact JSONL.
 
-  Returns iodata with one JSON object per line, ending with summary.
+  Returns one JSON object per line, ending with the summary. Documents without
+  `"tests"` (`--summary-only`) render as just the summary line.
 
   ## Examples
 
-      tests = [%{name: "test", file: "test.exs", line: 1, state: "passed", ...}]
-      summary = %{total: 1, passed: 1, ...}
-      build_compact_output(tests, summary, [])
+      build_compact_output(%{
+        "tests" => [%{"name" => "test", "file" => "test.exs", "line" => 1, "state" => "passed", ...}],
+        "summary" => %{"total" => 1, "passed" => 1, ...}
+      })
       #=> "{\\"f\\":\\"test.exs:1\\",\\"n\\":\\"test\\",\\"s\\":\\"passed\\"}\\n{\\"summary\\":{...}}\\n"
 
   """
-  @spec build_compact_output([encoded_test()] | nil, summary(), keyword()) :: iodata()
-  # nil means summary_only mode - no test lines, just the summary
-  def build_compact_output(nil, summary, opts), do: build_compact_output([], summary, opts)
+  @spec build_compact_output(ExUnitJSON.Retry.document()) :: iodata()
+  def build_compact_output(%{"summary" => summary} = doc) do
+    test_lines = for test <- Map.get(doc, "tests", []), do: compact_entry(test, "#{test["file"]}:#{test["line"]}")
 
-  def build_compact_output(tests, summary, opts) do
-    patterns = Keyword.get(opts, :filter_out, [])
-
-    test_lines =
-      tests
-      |> Filters.apply_filter_out(patterns)
-      |> Enum.map(&encode_compact_test/1)
-
-    summary_line = JSON.encode!(%{summary: summary})
-
-    # Join with newlines, add trailing newline
-    Enum.join(test_lines ++ [summary_line], "\n") <> "\n"
-  end
-
-  @doc """
-  Encodes a single test as a compact JSON object.
-
-  ## Keys
-
-  - `f` - file:line
-  - `n` - name
-  - `s` - state
-  - `e` - error (first line only, only if failed)
-  - `x` - filtered (only if true)
-
-  ## Examples
-
-      test = %{file: "test.exs", line: 10, name: "passes", state: "passed", failures: []}
-      encode_compact_test(test)
-      #=> "{\\"f\\":\\"test.exs:10\\",\\"n\\":\\"passes\\",\\"s\\":\\"passed\\"}"
-
-  """
-  @spec encode_compact_test(encoded_test()) :: String.t()
-  def encode_compact_test(test) do
-    base = %{
-      "f" => "#{test.file}:#{test.line}",
-      "n" => test.name,
-      "s" => test.state
-    }
-
-    # Add error message (first line only) for failed tests
-    compact =
-      if test.state == "failed" and test.failures != [] do
-        error_msg = extract_first_error_line(test.failures)
-        Map.put(base, "e", error_msg)
-      else
-        base
+    summary_line =
+      case Map.get(doc, "module_failures", []) do
+        [] -> %{"summary" => summary}
+        modules -> %{"summary" => summary, "module_failures" => Enum.map(modules, &compact_entry(&1, &1["file"]))}
       end
 
-    # Add filtered flag if present
-    compact =
-      if Map.get(test, :filtered, false) do
-        Map.put(compact, "x", true)
-      else
-        compact
-      end
-
-    JSON.encode!(compact)
+    Enum.map(test_lines ++ [summary_line], &[JSON.encode_to_iodata!(&1), "\n"])
   end
 
-  @doc false
-  # Extracts the first line of the first failure's error message
-  @spec extract_first_error_line([map()]) :: String.t()
-  defp extract_first_error_line([first_failure | _]) do
-    first_failure
-    |> Map.get(:message, "")
-    |> String.trim()
-    |> String.split("\n", parts: 2)
-    |> List.first()
-    |> String.trim()
+  defp compact_entry(entry, location) do
+    base = %{"f" => location, "n" => entry["name"], "s" => entry["state"]}
+    base = if entry["filtered"], do: Map.put(base, "x", true), else: base
+
+    # Add error message (first line only) for failed entries
+    case entry do
+      %{"state" => "failed", "failures" => [failure | _]} -> Map.put(base, "e", first_line(failure["message"] || ""))
+      _ -> base
+    end
+  end
+
+  defp first_line(message) do
+    message |> String.trim() |> String.split("\n", parts: 2) |> hd() |> String.trim()
   end
 end

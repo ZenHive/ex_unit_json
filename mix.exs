@@ -84,7 +84,7 @@ defmodule ExUnitJSON.MixProject do
 
   defp test_json_cover(_args) do
     {_out, status} =
-      System.cmd("mix", ["test.json", "--cover", "--cover-threshold", "90"],
+      System.cmd("mix", ["test.json", "--exclude", "coverage_unit", "--cover", "--cover-threshold", "90"],
         env: [{"MIX_ENV", "test"}],
         into: IO.stream(:stdio, :line)
       )

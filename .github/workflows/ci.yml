@@ -43,7 +43,7 @@ jobs:
       - name: Run coverage unit tests without instrumentation
         run: mix test.json --no-retry --quiet --only coverage_unit
       - name: Run remaining tests including all integration suites
-        run: mix test.json --no-retry --quiet --cover --cover-threshold 90
+        run: mix test.json --no-retry --quiet --exclude coverage_unit --cover --cover-threshold 90
 
       - name: Quality checks
         if: matrix.quality

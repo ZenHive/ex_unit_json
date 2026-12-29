@@ -1,3 +1,31 @@
+defmodule ExUnitJSON.SilentShell do
+  # Mix.Shell.Quiet still prints "==> app" headers for umbrella children, which
+  # would end up in front of the JSON document on stdout.
+  @moduledoc false
+
+  @behaviour Mix.Shell
+
+  alias Mix.Shell.Quiet
+
+  @impl Mix.Shell
+  def print_app, do: :ok
+
+  @impl Mix.Shell
+  defdelegate info(message), to: Quiet
+
+  @impl Mix.Shell
+  defdelegate error(message), to: Quiet
+
+  @impl Mix.Shell
+  defdelegate prompt(message), to: Quiet
+
+  @impl Mix.Shell
+  defdelegate yes?(message, options \\ []), to: Quiet
+
+  @impl Mix.Shell
+  defdelegate cmd(command, options \\ []), to: Quiet
+end
+
 defmodule Mix.Tasks.Test.Json do
   @shortdoc "Run tests with JSON output"
 
@@ -66,8 +94,32 @@ defmodule Mix.Tasks.Test.Json do
       }
 
   The `threshold` and `threshold_met` fields are added only when
-  `--cover-threshold` is used. Coverage cannot be combined with `--compact`
-  (a warning is printed and coverage data is omitted).
+  `--cover-threshold` is used. Coverage data cannot be included in `--compact`
+  output (a warning is printed and the data is omitted), but the threshold is
+  still enforced.
+
+  Project modules that could not be instrumented or analysed, or whose source
+  file is unknown, are listed in `unmeasured_modules` (omitted when empty). `--cover-threshold` fails while any
+  module is unmeasured, and a run that measures no lines reports `0.0` percent.
+
+  ### Ignoring modules
+
+  Modules listed in `test_coverage: [ignore_modules: ...]` in `mix.exs` are left
+  out of the report and the totals. As in `mix test --cover`, atoms match one
+  module exactly and regexes are matched against `inspect(module)`:
+
+      def project do
+        [
+          # ...
+          test_coverage: [ignore_modules: [MyApp.Repo, ~r/^MyAppWeb\\./]]
+        ]
+      end
+
+  ### Umbrella projects
+
+  `--cover` is not supported from an umbrella root: the task exits with an error
+  before running any tests. Run it from inside a child application that depends
+  on `:ex_unit_json` instead.
 
   ## Default Behavior (v0.3.0+)
 
@@ -168,57 +220,87 @@ defmodule Mix.Tasks.Test.Json do
   @impl Mix.Task
   def run(args) do
     ensure_test_env!()
+    shell = Mix.shell()
+    previous_opts = Application.fetch_env(:ex_unit_json, :opts)
 
+    try do
+      run_and_publish(args)
+    after
+      Mix.shell(shell)
+
+      case previous_opts do
+        {:ok, opts} -> Application.put_env(:ex_unit_json, :opts, opts)
+        :error -> Application.delete_env(:ex_unit_json, :opts)
+      end
+    end
+  end
+
+  defp run_and_publish(args) do
     # Extract only our options, pass everything else to mix test unchanged
-    {opts, test_args} = extract_json_opts(args)
-    opts = normalize_cover_threshold!(opts)
-
-    # Setup quiet mode if requested
-    maybe_enable_quiet_mode(opts)
+    {opts, test_args} = parse_json_opts(args)
+    opts = opts |> normalize_cover_threshold!() |> expand_output_path()
+    umbrella? = Mix.Project.umbrella?()
 
     # Coverage is OFF by default, enable with --cover
     cover_enabled? = Keyword.get(opts, :cover, false)
 
-    # Decide auto-retry up front (drives temp buffering). Capture the user's
-    # passthrough args before coverage injects its own --exclude, so the retry
-    # subprocess re-runs with the same selection the user asked for.
+    if umbrella?, do: prepare_umbrella!(cover_enabled?)
+    silence_shell_and_logger(opts, umbrella?)
     retry_enabled? = retry_enabled?(opts, test_args)
-    passthrough_args = test_args
 
-    # Ensure project is compiled before coverage instrumentation.
-    # On clean builds, compile_project_modules() would otherwise find no beam files
-    # because Mix.Task.run("test", ...) triggers compilation AFTER coverage starts.
-    if cover_enabled?, do: precompile_for_coverage(test_args)
-
-    test_args = maybe_start_coverage(test_args, cover_enabled?)
-
-    umbrella? = Mix.Project.umbrella?()
+    if cover_enabled? do
+      # On clean builds there are no beam files to instrument until the project
+      # is compiled, which mix test would only do after coverage has started.
+      precompile_for_coverage(test_args)
+      start_coverage()
+    end
 
     # Check if user should use --failed (warn by default, block if configured).
     # Auto-retry supersedes the manual hint, so the TIP is suppressed when on.
-    # Uses the user's original args — coverage's internal --exclude must not
-    # make the run look user-focused and silently suppress the TIP.
-    handle_failed_usage_check(opts, passthrough_args, retry_enabled?)
+    handle_failed_usage_check(opts, test_args, retry_enabled?)
 
     # Compute hint for JSON output (suggests --failed when appropriate).
     # Skipped when auto-retry is handling re-runs to avoid double-signalling.
-    opts = if retry_enabled?, do: opts, else: maybe_add_hint_opt(opts, passthrough_args)
+    opts = if retry_enabled?, do: opts, else: maybe_add_hint_opt(opts, test_args, failures_file())
 
-    # Single-app runs publish only once, after Mix has applied its exit policies.
-    # Umbrella apps keep their existing shared output and aggregation behavior.
-    buffer =
-      cond do
-        not umbrella? -> temp_path("ex_unit_json")
-        opts[:output] -> nil
-        cover_enabled? or opts[:quiet] -> temp_path("ex_unit_json")
-        true -> nil
-      end
+    if opts[:output], do: clear_output_file(opts[:output])
 
-    maybe_clear_output_file(opts)
-    if buffer, do: clear_output_file(buffer)
+    doc = with_private_file(&run_suite(opts, test_args, retry_enabled?, umbrella?, &1))
+    coverage = if cover_enabled?, do: collect_coverage(opts)
+    {doc, healed?} = if retry_enabled?, do: retry_failures(doc, opts, test_args), else: {doc, false}
 
-    formatter_opts = Keyword.put(opts, :retry, retry_enabled?)
-    formatter_opts = if buffer, do: Keyword.put(formatter_opts, :output, buffer), else: formatter_opts
+    publish_after_mix_exit(doc, opts, coverage, healed?)
+    if below_threshold?(coverage), do: abort_below_threshold(coverage)
+    :ok
+  end
+
+  defp prepare_umbrella!(true = _cover_enabled?) do
+    Mix.raise("""
+    "mix test.json --cover" is not supported from an umbrella root.
+
+    Run it from inside a child application that depends on :ex_unit_json, for example:
+
+        cd apps/my_app && mix test.json --cover
+    """)
+  end
+
+  # Compiling a child app prunes the code path down to that child's own deps,
+  # which need not include :ex_unit_json. Modules already loaded stay available.
+  defp prepare_umbrella!(false = _cover_enabled?) do
+    Application.load(:ex_unit_json)
+    :ex_unit_json |> Application.spec(:modules) |> Code.ensure_all_loaded!()
+  end
+
+  # Runs the suite (every child suite in an umbrella) into a private buffer and
+  # returns the decoded document.
+  # sobelow_skip ["Traversal.FileModule"]
+  defp run_suite(opts, test_args, retry_enabled?, umbrella?, buffer) do
+    # The buffer always holds a complete document; --compact is a rendering of it.
+    formatter_opts =
+      opts
+      |> Keyword.delete(:compact)
+      |> Keyword.merge(output: buffer, retry: retry_enabled?, merge_output: umbrella?)
+
     Application.put_env(:ex_unit_json, :opts, formatter_opts)
 
     # Use --formatter flag instead of ExUnit.configure to avoid race conditions
@@ -226,87 +308,57 @@ defmodule Mix.Tasks.Test.Json do
     # as it uses mix test's native formatter handling.
     Mix.Task.run("test", ["--formatter", "ExUnitJSON.Formatter" | test_args])
 
-    cond do
-      umbrella? ->
-        finalize_without_retry(formatter_opts, cover_enabled?, buffer)
+    # No suite ran at all, e.g. no stale tests or unmatched paths.
+    if not File.exists?(buffer), do: ExUnitJSON.Formatter.write_empty(formatter_opts)
 
-      not File.exists?(buffer) ->
-        after_mix_exit(fn status -> ExUnitJSON.Formatter.write_empty(opts, status) end)
-
-      retry_enabled? ->
-        run_retry_flow(opts, cover_enabled?, buffer, passthrough_args)
-
-      true ->
-        publish_buffer(buffer, opts)
-        if cover_enabled?, do: merge_coverage_into_file(buffer, opts)
-    end
+    buffer |> File.read!() |> JSON.decode!()
   end
 
-  defp publish_buffer(buffer, opts) do
-    after_mix_exit(fn status ->
-      content = File.read!(buffer)
-      File.rm(buffer)
+  # The single place that emits the result and settles the exit status. Hooks run
+  # newest first, so registering for the next batch means Mix has already applied
+  # its test and compiler exit policies when we inspect the status.
+  defp publish_after_mix_exit(doc, opts, coverage, healed?) do
+    test_failure_status = ExUnit.configuration()[:exit_status]
+    below_threshold? = below_threshold?(coverage)
 
-      output =
+    publish = fn status ->
+      status =
         cond do
-          status == 0 ->
-            content
-
-          opts[:compact] ->
-            # Only the last JSONL record contains the summary.
-            [summary | tests] = content |> String.split("\n", trim: true) |> Enum.reverse()
-            [tests |> Enum.reverse() |> Enum.map(&[&1, "\n"]), failed_summary(summary), "\n"]
-
-          true ->
-            failed_summary(content)
+          # Only a verified retry supersedes Mix's ordinary test failure.
+          healed? and status == test_failure_status and not below_threshold? -> 0
+          below_threshold? and status == 0 -> @cover_threshold_exit_code
+          true -> status
         end
 
-      ExUnitJSON.Formatter.write_output(output, opts[:output])
-    end)
+      doc = if status == 0, do: doc, else: put_in(doc, ["summary", "result"], "failed")
+      doc |> render(opts, coverage) |> ExUnitJSON.Formatter.write_output(opts[:output])
+      exit({:shutdown, status})
+    end
+
+    System.at_exit(fn _ -> System.at_exit(publish) end)
   end
 
-  defp failed_summary(json) do
-    doc = :json.decode(json)
-    :json.encode(put_in(doc, ["summary", "result"], "failed"))
-  end
-
-  @doc false
-  # The original (no-retry) coverage/buffer output handling.
-  # Note: we don't call Coverage.stop() here because :cover.stop() can kill
-  # processes that imported cover-compiled modules. The cover server is cleaned
-  # up when the process exits.
-  @spec finalize_without_retry(keyword(), boolean(), String.t() | nil) :: :ok
-  defp finalize_without_retry(opts, cover_enabled?, temp_output_path) do
+  defp render(doc, opts, coverage) do
     cond do
-      cover_enabled? and temp_output_path ->
-        merge_coverage_into_output(temp_output_path, opts)
-
-      cover_enabled? and Keyword.has_key?(opts, :output) ->
-        merge_coverage_into_file(Keyword.get(opts, :output), opts)
-
-      temp_output_path ->
-        output_buffered_json(temp_output_path)
-
-      true ->
-        :ok
+      opts[:compact] -> ExUnitJSON.CompactOutput.build_compact_output(doc)
+      coverage -> doc |> Map.put("coverage", coverage) |> JSON.encode_to_iodata!()
+      true -> JSON.encode_to_iodata!(doc)
     end
   end
 
-  @doc false
-  # Clears the output file at the start of a run so the formatter can distinguish
-  # "file from an earlier app in this umbrella run" from "stale file from a previous run".
-  @spec maybe_clear_output_file(keyword()) :: :ok
-  defp maybe_clear_output_file(opts) do
-    case Keyword.get(opts, :output) do
-      nil -> :ok
-      path -> clear_output_file(path)
+  # Umbrella children run with their own directory as cwd, so a relative path
+  # has to be resolved against the invocation directory up front.
+  defp expand_output_path(opts) do
+    case Keyword.fetch(opts, :output) do
+      {:ok, path} -> Keyword.put(opts, :output, Path.expand(path))
+      :error -> opts
     end
   end
 
   @doc false
   # Public for testing. Removes the output file; when removal fails, falls back to
-  # truncating it; when that also fails, raises — silently merging stale results
-  # from a previous run into this run's output is never acceptable.
+  # truncating it; when that also fails, raises — a run that dies early must not
+  # leave results from a previous run behind.
   # sobelow_skip ["Traversal.FileModule"]
   @spec clear_output_file(String.t()) :: :ok
   def clear_output_file(path) do
@@ -315,7 +367,7 @@ defmodule Mix.Tasks.Test.Json do
       Mix.raise("""
       Could not clear output file #{path}: #{:file.format_error(reason)}
 
-      Stale results from a previous run would be merged into this run's output.
+      Stale results from a previous run could be mistaken for this run's output.
       Remove the file or choose a different --output path.
       """)
     else
@@ -326,8 +378,10 @@ defmodule Mix.Tasks.Test.Json do
   @doc false
   # Public for testing: the option parser is the task's core parsing contract, and
   # unit tests must exercise the production implementation, not a copy of it.
+  # Extracts ex_unit_json-specific options, passes everything else through unchanged.
+  # Uses pattern matching to avoid OptionParser mangling unknown switches like --only.
   @spec parse_json_opts([String.t()]) :: {keyword(), [String.t()]}
-  def parse_json_opts(args), do: extract_json_opts(args)
+  def parse_json_opts(args), do: extract_json_opts(args, [], [])
 
   @doc false
   # Public for testing: decides the compile invocation for coverage precompilation,
@@ -353,11 +407,6 @@ defmodule Mix.Tasks.Test.Json do
     :ok
   end
 
-  @doc false
-  # Extracts ex_unit_json-specific options, passes everything else through unchanged.
-  # Uses pattern matching to avoid OptionParser mangling unknown switches like --only.
-  defp extract_json_opts(args), do: extract_json_opts(args, [], [])
-
   defp extract_json_opts([], opts, remaining) do
     {merge_list_opts(Enum.reverse(opts)), Enum.reverse(remaining)}
   end
@@ -378,7 +427,8 @@ defmodule Mix.Tasks.Test.Json do
     extract_json_opts(rest, [{:first_failure, true} | opts], remaining)
   end
 
-  defp extract_json_opts(["--output", value | rest], opts, remaining) do
+  defp extract_json_opts(["--output" | rest], opts, remaining) do
+    {value, rest} = pop_value!("--output", rest)
     extract_json_opts(rest, [{:output, value} | opts], remaining)
   end
 
@@ -386,7 +436,8 @@ defmodule Mix.Tasks.Test.Json do
     extract_json_opts(rest, [{:compact, true} | opts], remaining)
   end
 
-  defp extract_json_opts(["--filter-out", value | rest], opts, remaining) do
+  defp extract_json_opts(["--filter-out" | rest], opts, remaining) do
+    {value, rest} = pop_value!("--filter-out", rest)
     extract_json_opts(rest, [{:filter_out, value} | opts], remaining)
   end
 
@@ -410,12 +461,26 @@ defmodule Mix.Tasks.Test.Json do
     extract_json_opts(rest, [{:cover, true} | opts], remaining)
   end
 
-  defp extract_json_opts(["--cover-threshold", value | rest], opts, remaining) do
+  defp extract_json_opts(["--cover-threshold" | rest], opts, remaining) do
+    {value, rest} = pop_value!("--cover-threshold", rest)
     extract_json_opts(rest, [{:cover_threshold, value} | opts], remaining)
   end
 
   defp extract_json_opts([arg | rest], opts, remaining) do
     extract_json_opts(rest, opts, [arg | remaining])
+  end
+
+  # Values like "-32000" or "- expected" are legitimate --filter-out patterns, so
+  # only a dash followed by a letter counts as the next flag.
+  defp pop_value!(flag, args) do
+    case args do
+      [value | rest] ->
+        if value =~ ~r/^--?[a-zA-Z]/, do: Mix.raise("#{flag} requires a value, got the flag #{value}")
+        {value, rest}
+
+      [] ->
+        Mix.raise("#{flag} requires a value")
+    end
   end
 
   @doc false
@@ -432,40 +497,38 @@ defmodule Mix.Tasks.Test.Json do
     end
   end
 
-  @doc false
-  # Enables quiet mode: suppresses Mix shell and Logger output for clean JSON
-  @spec maybe_enable_quiet_mode(keyword()) :: :ok
-  defp maybe_enable_quiet_mode(opts) do
-    if Keyword.get(opts, :quiet, false) do
-      Mix.shell(Mix.Shell.Quiet)
-      :logger.remove_handler(:default)
-      Application.put_env(:logger, :level, :error)
-    end
-
+  # Umbrella runs always need the silent shell: Mix announces every child on stdout.
+  defp silence_shell_and_logger(opts, umbrella?) do
+    quiet? = Keyword.get(opts, :quiet, false)
+    if quiet? or umbrella?, do: Mix.shell(ExUnitJSON.SilentShell)
+    if quiet?, do: silence_console_logger()
     :ok
   end
 
-  @doc false
-  # Starts coverage instrumentation and excludes conflicting tests.
-  # A failed start is surfaced on stderr instead of silently producing
-  # incomplete or empty coverage data.
-  @spec maybe_start_coverage([String.t()], boolean()) :: [String.t()]
-  defp maybe_start_coverage(test_args, true = _cover_enabled?) do
-    case ExUnitJSON.Coverage.start() do
-      {:error, reason} ->
-        IO.puts(
-          :stderr,
-          "Warning: coverage instrumentation failed (#{inspect(reason)}); coverage data may be incomplete."
-        )
+  # Mutes only the console handler, which shares stdout with the JSON document.
+  # The global Logger level also decides what capture_log sees, so it has to stay
+  # as the project configured it.
+  defp silence_console_logger do
+    :logger.remove_handler(:default)
 
-      _ ->
-        :ok
+    case Application.get_env(:logger, :default_handler, []) do
+      false -> :ok
+      handler -> Application.put_env(:logger, :default_handler, Keyword.put(handler, :level, :none))
     end
-
-    ["--exclude", "coverage_unit" | test_args]
   end
 
-  defp maybe_start_coverage(test_args, false = _cover_enabled?), do: test_args
+  defp start_coverage do
+    case ExUnitJSON.Coverage.start() do
+      :ok ->
+        :ok
+
+      {:error, {:compile_failed, errors}} ->
+        IO.puts(:stderr, "Warning: coverage instrumentation failed for some modules: #{inspect(errors)}")
+
+      {:error, reason} ->
+        Mix.raise("Could not start coverage: #{inspect(reason)}")
+    end
+  end
 
   @doc false
   # Checks failed usage and shows warning/error as appropriate.
@@ -476,7 +539,7 @@ defmodule Mix.Tasks.Test.Json do
   defp handle_failed_usage_check(opts, test_args, retry_enabled?) do
     quiet? = Keyword.get(opts, :quiet, false)
 
-    case check_failed_usage(opts, test_args) do
+    case check_failed_usage(opts, test_args, failures_file()) do
       {:error, :blocked, count} ->
         other_args = Enum.join(test_args, " ")
 
@@ -533,40 +596,20 @@ defmodule Mix.Tasks.Test.Json do
     end
   end
 
-  @doc false
-  # Returns path to ExUnit's failures file, matching where mix test writes it.
-  # Path format: _build/#{env}/lib/#{app}/.mix/.mix_test_failures
-  @spec failures_file() :: String.t()
-  defp failures_file do
-    case Mix.Project.config()[:app] do
-      nil -> ".mix_test_failures"
-      app -> Path.join(["_build", to_string(Mix.env()), "lib", to_string(app), ".mix", ".mix_test_failures"])
-    end
-  end
+  # Where mix test writes its manifest (honors MIX_BUILD_PATH and friends).
+  defp failures_file, do: Path.join(Mix.Project.manifest_path(), ".mix_test_failures")
 
   @doc false
-  # Adds :hint to opts when --failed would speed up iteration.
+  # Public for testing. Adds :hint to opts when --failed would speed up iteration.
   # Returns opts unchanged when: --failed already used, specific file targeted, or no previous failures.
-  @spec maybe_add_hint_opt(keyword(), [String.t()]) :: keyword()
-  defp maybe_add_hint_opt(opts, test_args) do
-    failures_path = failures_file()
-    has_failed_flag = "--failed" in test_args
-    has_specific_target = Enum.any?(test_args, &test_path?/1)
+  @spec maybe_add_hint_opt(keyword(), [String.t()], String.t()) :: keyword()
+  def maybe_add_hint_opt(opts, test_args, failures_path) do
+    count = count_previous_failures(failures_path)
 
-    cond do
-      has_failed_flag ->
-        opts
-
-      has_specific_target ->
-        opts
-
-      not File.exists?(failures_path) ->
-        opts
-
-      true ->
-        count = count_previous_failures(failures_path)
-        hint = "#{count} test(s) failed previously. Use --failed to re-run only those."
-        Keyword.put(opts, :hint, hint)
+    if count == 0 or "--failed" in test_args or Enum.any?(test_args, &test_path?/1) do
+      opts
+    else
+      Keyword.put(opts, :hint, "#{count} test(s) failed previously. Use --failed to re-run only those.")
     end
   end
 
@@ -578,37 +621,26 @@ defmodule Mix.Tasks.Test.Json do
   end
 
   @doc false
-  # Counts number of test identifiers in .mix_test_failures file.
-  # File is Erlang term format (list of test identifiers), not text.
+  # Public for testing. Counts number of test identifiers in .mix_test_failures file.
+  # File is Erlang term format, not text. Missing or malformed files count as 0.
+  # sobelow_skip ["Traversal.FileModule", "Misc.BinToTerm"]
   @spec count_previous_failures(String.t()) :: non_neg_integer()
-  defp count_previous_failures(path) do
-    if File.exists?(path) do
-      case File.read(path) do
-        {:ok, content} when byte_size(content) > 0 ->
-          try do
-            case :erlang.binary_to_term(content) do
-              # New format (Elixir 1.17+): {version, %{test_id => state}}
-              {_version, failures_map} when is_map(failures_map) ->
-                map_size(failures_map)
+  def count_previous_failures(path) do
+    case File.read(path) do
+      {:ok, content} ->
+        case :erlang.binary_to_term(content) do
+          # New format (Elixir 1.17+): {version, %{test_id => state}}
+          {_version, failures_map} when is_map(failures_map) -> map_size(failures_map)
+          # Old format: list of test identifiers
+          failures when is_list(failures) -> length(failures)
+          _ -> 0
+        end
 
-              # Old format: list of test identifiers
-              failures when is_list(failures) ->
-                length(failures)
-
-              _ ->
-                0
-            end
-          rescue
-            # Malformed file - silently return 0
-            _ -> 0
-          end
-
-        _ ->
-          0
-      end
-    else
-      0
+      {:error, _} ->
+        0
     end
+  rescue
+    ArgumentError -> 0
   end
 
   @doc false
@@ -616,8 +648,7 @@ defmodule Mix.Tasks.Test.Json do
   @spec focused_run?([String.t()]) :: boolean()
   def focused_run?(test_args) do
     Enum.any?(test_args, fn arg ->
-      String.ends_with?(arg, ".exs") or
-        String.contains?(arg, ".exs:") or
+      test_path?(arg) or
         File.dir?(arg) or
         String.starts_with?(arg, "--only") or
         String.starts_with?(arg, "--exclude")
@@ -625,14 +656,12 @@ defmodule Mix.Tasks.Test.Json do
   end
 
   @doc false
-  # Checks if user should be warned/blocked about not using --failed.
+  # Public for testing. Checks if user should be warned/blocked about not using --failed.
   # Returns :ok, {:warn, count}, or {:error, :blocked, count}
-  @spec check_failed_usage(keyword(), [String.t()]) :: :ok | {:warn, pos_integer()} | {:error, :blocked, pos_integer()}
-  defp check_failed_usage(opts, test_args) do
-    failures_path = failures_file()
-
-    with true <- File.exists?(failures_path),
-         count when count > 0 <- count_previous_failures(failures_path),
+  @spec check_failed_usage(keyword(), [String.t()], String.t()) ::
+          :ok | {:warn, pos_integer()} | {:error, :blocked, pos_integer()}
+  def check_failed_usage(opts, test_args, failures_path) do
+    with count when count > 0 <- count_previous_failures(failures_path),
          false <- "--failed" in test_args,
          false <- focused_run?(test_args),
          false <- Keyword.get(opts, :no_warn, false) do
@@ -646,9 +675,20 @@ defmodule Mix.Tasks.Test.Json do
     end
   end
 
-  defp temp_path(prefix) do
-    unique = System.unique_integer([:positive, :monotonic])
-    Path.join(System.tmp_dir!(), "#{prefix}_#{System.pid()}_#{unique}.json")
+  # Results can contain sensitive values, so they only ever live in a directory
+  # that other users cannot enter. mkdir! fails if the path already exists.
+  # sobelow_skip ["Traversal.FileModule"]
+  defp with_private_file(fun) do
+    name = "ex_unit_json_#{System.pid()}_#{Base.url_encode64(:rand.bytes(12))}"
+    dir = Path.join(System.tmp_dir!(), name)
+    File.mkdir!(dir)
+
+    try do
+      File.chmod!(dir, 0o700)
+      fun.(Path.join(dir, "result.json"))
+    after
+      File.rm_rf(dir)
+    end
   end
 
   @doc false
@@ -684,46 +724,21 @@ defmodule Mix.Tasks.Test.Json do
     "--failed" in test_args or Enum.any?(test_args, &String.contains?(&1, ".exs:"))
   end
 
-  @doc false
-  # Orchestrates the retry overlay: read run 1, and if it has failures, re-run
-  # the failed subset in a subprocess and merge. Coverage (if enabled) is
-  # collected from run 1 only and re-attached to the final document.
-  @spec run_retry_flow(keyword(), boolean(), String.t() | nil, [String.t()]) :: :ok
-  defp run_retry_flow(opts, cover_enabled?, buffer, passthrough_args) do
-    coverage = if cover_enabled?, do: collect_coverage_with_threshold(opts)
+  # Retry overlay: if run 1 has failures, re-run the failed subset in a
+  # subprocess and merge. Returns the document and whether every failure healed.
+  defp retry_failures(run1, opts, test_args) do
+    {doc, healed?} =
+      if document_has_failures?(run1) and run1["summary"]["truncated"] != true do
+        retry_once(run1, test_args)
+      else
+        {run1, false}
+      end
 
-    case read_document(buffer) do
-      {:ok, run1} ->
-        File.rm(buffer)
-
-        {doc, healed?} =
-          if document_has_failures?(run1) and run1["summary"]["truncated"] != true do
-            retry_once(run1, passthrough_args)
-          else
-            {run1, false}
-          end
-
-        doc = doc |> filter_retry_output(opts) |> maybe_attach_coverage(coverage)
-        exit_status = ExUnit.configuration()[:exit_status]
-
-        after_mix_exit(fn status ->
-          # Only a verified retry supersedes Mix's ordinary test failure.
-          clear? = healed? and status == exit_status and not match?({_, false}, coverage)
-          doc = if status != 0 and not clear?, do: put_in(doc, ["summary", "result"], "failed"), else: doc
-          ExUnitJSON.Formatter.write_output(:json.encode(doc), opts[:output])
-          if clear?, do: exit({:shutdown, 0})
-        end)
-
-        maybe_exit_for_coverage(coverage)
-
-      {:error, _} ->
-        publish_buffer(buffer, opts)
-        if cover_enabled?, do: merge_coverage_into_file(buffer, opts)
-    end
+    {filter_retry_output(doc, opts), healed?}
   end
 
   defp retry_once(run1, args) do
-    case run_retry_subprocess(args) do
+    case with_private_file(&run_retry_subprocess(args, &1)) do
       {:ok, run2, status} ->
         merged = ExUnitJSON.Retry.merge(run1, run2)
 
@@ -744,19 +759,18 @@ defmodule Mix.Tasks.Test.Json do
   # subprocess. ExUnit cannot run twice in one VM, so a subprocess is required.
   # `--failed` keeps the retry from recursing (retry_enabled?/2 is false when
   # --failed is present). `--all` makes run 2 report every re-run test's state.
-  @spec run_retry_subprocess([String.t()]) :: {:ok, map(), non_neg_integer()} | :error
-  defp run_retry_subprocess(passthrough_args) do
-    tmp2 = temp_path("ex_unit_json_retry")
-    args = ["test.json", "--failed", "--all", "--output", tmp2 | passthrough_args]
+  # sobelow_skip ["Traversal.FileModule"]
+  @spec run_retry_subprocess([String.t()], String.t()) :: {:ok, map(), non_neg_integer()} | :error
+  defp run_retry_subprocess(passthrough_args, output) do
+    args = ["test.json", "--failed", "--all", "--output", output | passthrough_args]
 
     {_output, exit_code} =
       System.cmd("mix", args, cd: File.cwd!(), stderr_to_stdout: true, env: [{"MIX_ENV", "test"}])
 
-    result = read_document(tmp2)
-    File.rm(tmp2)
-
-    case result do
-      {:ok, doc} -> {:ok, doc, exit_code}
+    with {:ok, content} <- File.read(output),
+         {:ok, doc} <- JSON.decode(content) do
+      {:ok, doc, exit_code}
+    else
       {:error, _} -> :error
     end
   end
@@ -766,43 +780,6 @@ defmodule Mix.Tasks.Test.Json do
       Map.update!(doc, "tests", &Enum.filter(&1, fn test -> test["state"] == "failed" end))
     else
       doc
-    end
-  end
-
-  # Hooks run newest first. Register for the next batch so Mix has already
-  # applied its test and compiler exit policies when we inspect the status.
-  defp after_mix_exit(callback) do
-    System.at_exit(fn _ -> System.at_exit(callback) end)
-  end
-
-  @doc false
-  @spec maybe_attach_coverage(map(), term()) :: map()
-  defp maybe_attach_coverage(doc, nil), do: doc
-  defp maybe_attach_coverage(doc, {coverage, _threshold_met?}), do: Map.put(doc, "coverage", coverage)
-
-  @doc false
-  # For the green/fallback path: enforce the cover threshold if one was set.
-  @spec maybe_exit_for_coverage(term()) :: :ok
-  defp maybe_exit_for_coverage(nil), do: :ok
-  defp maybe_exit_for_coverage({coverage, threshold_met?}), do: maybe_exit_on_cover_threshold(threshold_met?, coverage)
-
-  @doc false
-  # Reads and decodes a buffered JSON document. Returns {:error, _} when the
-  # file is missing, empty, or not valid JSON (so callers can fall back).
-  @spec read_document(String.t() | nil) :: {:ok, map()} | {:error, atom()}
-  defp read_document(nil), do: {:error, :no_path}
-
-  defp read_document(path) do
-    case File.read(path) do
-      {:ok, content} when byte_size(content) > 0 ->
-        try do
-          {:ok, :json.decode(content)}
-        rescue
-          _ -> {:error, :invalid_json}
-        end
-
-      _ ->
-        {:error, :no_output}
     end
   end
 
@@ -819,118 +796,8 @@ defmodule Mix.Tasks.Test.Json do
   end
 
   @doc false
-  # Outputs buffered JSON from temp file and cleans up.
-  @spec output_buffered_json(String.t()) :: :ok
-  defp output_buffered_json(path) do
-    case File.read(path) do
-      {:ok, content} ->
-        IO.write(content)
-        File.rm(path)
-        :ok
-
-      {:error, _} ->
-        # File might not exist if tests crashed early
-        :ok
-    end
-  end
-
-  @doc false
-  # Merges coverage data into the JSON output and writes to final destination.
-  @spec merge_coverage_into_output(String.t(), keyword()) :: :ok
-  defp merge_coverage_into_output(temp_path, opts) do
-    # Coverage cannot be merged into compact JSONL output.
-    # Compact mode outputs one JSON object per line, but coverage needs to be
-    # merged into the summary object which requires parsing the full document.
-    if Keyword.get(opts, :compact, false) do
-      IO.puts(:stderr, "Warning: --cover with --compact is not supported. Coverage data omitted.")
-      output_buffered_json(temp_path)
-      maybe_enforce_cover_threshold(opts)
-      return_ok()
-    else
-      merge_coverage_into_json(temp_path, opts)
-    end
-  end
-
-  @doc false
-  # Helper to return :ok (extracted for coverage of compact mode branch)
-  @spec return_ok() :: :ok
-  defp return_ok, do: :ok
-
-  @doc false
-  # Actually merges coverage into JSON output (non-compact mode)
-  @spec merge_coverage_into_json(String.t(), keyword()) :: :ok
-  defp merge_coverage_into_json(temp_path, opts) do
-    {coverage, threshold_met?} = collect_coverage_with_threshold(opts)
-
-    case File.read(temp_path) do
-      {:ok, content} ->
-        document = :json.decode(content)
-        merged = Map.put(document, "coverage", coverage)
-        encoded = :json.encode(merged)
-
-        case Keyword.get(opts, :output) do
-          # Output was set to temp_path, write to stdout
-          ^temp_path ->
-            IO.write(encoded)
-
-          # User specified explicit output path
-          user_path when is_binary(user_path) ->
-            File.write!(user_path, encoded)
-
-          # No output specified (shouldn't happen with coverage, but handle it)
-          nil ->
-            IO.write(encoded)
-        end
-
-        File.rm(temp_path)
-        maybe_exit_on_cover_threshold(threshold_met?, coverage)
-        :ok
-
-      {:error, _} ->
-        # File might not exist if tests crashed early
-        :ok
-    end
-  end
-
-  @doc false
-  # Merges coverage data into an existing output file.
-  # Used when user specifies --output and coverage is enabled.
-  @spec merge_coverage_into_file(String.t(), keyword()) :: :ok
-  defp merge_coverage_into_file(path, opts) do
-    # Coverage cannot be merged into compact JSONL output.
-    if Keyword.get(opts, :compact, false) do
-      IO.puts(:stderr, "Warning: --cover with --compact is not supported. Coverage data omitted.")
-      maybe_enforce_cover_threshold(opts)
-      return_ok()
-    else
-      merge_coverage_into_file_json(path, opts)
-    end
-  end
-
-  @doc false
-  # Actually merges coverage into file (non-compact mode)
-  @spec merge_coverage_into_file_json(String.t(), keyword()) :: :ok
-  defp merge_coverage_into_file_json(path, opts) do
-    {coverage, threshold_met?} = collect_coverage_with_threshold(opts)
-
-    case File.read(path) do
-      {:ok, content} ->
-        document = :json.decode(content)
-        merged = Map.put(document, "coverage", coverage)
-        encoded = :json.encode(merged)
-        File.write!(path, encoded)
-        maybe_exit_on_cover_threshold(threshold_met?, coverage)
-        :ok
-
-      {:error, _} ->
-        # File might not exist if tests crashed early
-        :ok
-    end
-  end
-
-  @doc false
   # Gets list of modules to ignore from mix.exs test_coverage config.
-  @spec get_coverage_ignore_modules() :: [module()]
+  @spec get_coverage_ignore_modules() :: [module() | Regex.t()]
   defp get_coverage_ignore_modules do
     case Mix.Project.config()[:test_coverage] do
       nil -> []
@@ -981,44 +848,42 @@ defmodule Mix.Tasks.Test.Json do
     threshold
   end
 
-  @doc false
-  @spec collect_coverage_with_threshold(keyword()) :: {map(), boolean() | nil}
-  defp collect_coverage_with_threshold(opts) do
-    ignore_modules = get_coverage_ignore_modules()
-    coverage = ExUnitJSON.Coverage.collect(ignore_modules)
+  defp collect_coverage(opts) do
+    if opts[:compact] do
+      IO.puts(:stderr, "Warning: --cover with --compact is not supported. Coverage data omitted.")
+    end
+
+    coverage = ExUnitJSON.Coverage.collect(get_coverage_ignore_modules())
 
     case Keyword.fetch(opts, :cover_threshold) do
       :error ->
-        {coverage, nil}
+        coverage
 
       {:ok, threshold} ->
-        threshold_met? = coverage["total_percentage"] >= threshold
-        updated = Map.merge(coverage, %{"threshold" => threshold, "threshold_met" => threshold_met?})
-        {updated, threshold_met?}
+        Map.merge(coverage, %{"threshold" => threshold, "threshold_met" => threshold_met?(coverage, threshold)})
     end
   end
 
   @doc false
-  @spec maybe_enforce_cover_threshold(keyword()) :: :ok
-  defp maybe_enforce_cover_threshold(opts) do
-    if Keyword.has_key?(opts, :cover_threshold) do
-      {coverage, threshold_met?} = collect_coverage_with_threshold(opts)
-      maybe_exit_on_cover_threshold(threshold_met?, coverage)
-    end
-
-    :ok
+  # Public for testing. Compares line counts because total_percentage is rounded.
+  @spec threshold_met?(map(), number()) :: boolean()
+  def threshold_met?(%{"total_lines" => total, "covered_lines" => covered} = coverage, threshold) do
+    total > 0 and covered * 100 >= threshold * total and not Map.has_key?(coverage, "unmeasured_modules")
   end
 
-  @doc false
-  @spec maybe_exit_on_cover_threshold(boolean() | nil, map()) :: :ok
-  defp maybe_exit_on_cover_threshold(nil, _coverage), do: :ok
-  defp maybe_exit_on_cover_threshold(true, _coverage), do: :ok
+  defp below_threshold?(coverage), do: match?(%{"threshold_met" => false}, coverage)
 
-  defp maybe_exit_on_cover_threshold(false, coverage) do
-    total = coverage["total_percentage"]
-    threshold = coverage["threshold"]
+  @spec abort_below_threshold(map()) :: no_return()
+  defp abort_below_threshold(coverage) do
+    case coverage do
+      %{"unmeasured_modules" => modules} ->
+        IO.puts(:stderr, "ERROR: Coverage is incomplete, could not measure: #{Enum.join(modules, ", ")}")
 
-    IO.puts(:stderr, "ERROR: Coverage #{total}% is below threshold #{threshold}%")
+      %{"covered_lines" => covered, "total_lines" => total, "threshold" => threshold} ->
+        percentage = coverage["total_percentage"]
+        IO.puts(:stderr, "ERROR: Coverage #{percentage}% (#{covered}/#{total} lines) is below threshold #{threshold}%")
+    end
+
     exit({:shutdown, @cover_threshold_exit_code})
   end
 end
