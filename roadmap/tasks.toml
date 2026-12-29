@@ -648,11 +648,10 @@ id = 34
 phase = 2
 bundle = "infrastructure"
 milestone = "v1_0"
-status = "pending"
+status = "done"
 title = "GitHub Actions CI matrix and dev/fixture dependency advisory remediation"
-markers = ["security"]
-assignee = "codex"
 scores = { d = 4, b = 9, u = 9 }
+markers = ["security"]
 acceptance_criteria = [
   "mix hex.audit reports zero unresolved advisories on both the root lockfile and test_apps/phoenix_app/mix.lock while preserving ex_unit_json's zero-runtime-dependency contract",
   "A GitHub Actions workflow runs on push and pull request across at least the supported floor (Elixir 1.18 / OTP 27) and the current release from .tool-versions",
@@ -668,6 +667,7 @@ out_of_scope = [
   "Adding any runtime dependency to ex_unit_json",
 ]
 touches = [".github/workflows/ci.yml", "mix.exs", "mix.lock", "test_apps/phoenix_app/mix.exs", "test_apps/phoenix_app/mix.lock", "README.md"]
+assignee = "codex"
 body = """
 There is no `.github/workflows/` directory at all — verified 2026-12-29, the path does not exist.
 
@@ -679,15 +679,23 @@ Consolidated 2026-12-29 (3-model review) to combine GitHub Actions CI setup with
 
 Before starting, inspect `.agents/skills/`, `.claude/skills/`, and global skills, load and apply all matching skills (`phx-deps-audit`, `phx-deps-update`, `code-style`, `elixir-idioms`, `testing`, `ex-unit-json`), and report which skills were applied.
 """
+implemented = "Added .github/workflows/ci.yml (Elixir 1.18/OTP 27, 1.19/28, 1.20.1/29 matrix with test_apps/* deps/compile, uninstrumented :coverage_unit, --no-retry coverage gate, and full quality gate incl. ex_dna/reach/hex.audit), gated >=1.19 analyzers in mix.exs, remediated root + test_apps/phoenix_app lockfile advisories to 0, and added CI badge + Elixir 1.18+/OTP 27+ docs in README.md."
+delivered_by = "codex"
+verified = true
+verified_by = "claude"
+verification_ref = "herdr-rev-t34"
 created_at = "2026-08-22"
+started_at = "2026-12-29"
 scored_at = "2026-12-29"
+done_at = "2026-12-29"
+shipped_in = "6144d79670e468d3939fe45dbd682e77497ec6ab"
 
 [[task]]
 id = 35
 phase = 2
 bundle = "failed_iteration"
 milestone = "v1_0"
-status = "pending"
+status = "done"
 title = "Preserve trustworthy suite verdicts across retries and Mix exit policies"
 scores = { d = 6, b = 10, u = 10 }
 markers = ["bug"]
@@ -709,15 +717,23 @@ Blast radius: core verdict and exit-code contract of `mix test.json`. Verify wit
 
 Before starting, inspect `.agents/skills/`, `.claude/skills/`, and global skills, load and apply all matching skills (`code-style`, `elixir-idioms`, `testing`, `ex-unit-json`), and report which skills were applied.
 """
+implemented = 'Added per-variant parameter_id fingerprinting and conservative retry classification in ExUnitJSON.Retry (preventing passing parameterized variants, stale skipped/excluded manifest entries, or un-rerun modules from healing real failures, and fixing summary.invalid counting), tracked --max-failures truncation in Formatter, enforced result: "failed" whenever module_failures != [] or Mix exits non-zero (incl. --warnings-as-errors and unmatched runs), buffered non-umbrella runs uniformly to emit valid JSON on empty runs while deleting require_match/buffer_failed?, isolated temp files per OS PID+random suffix, and added subprocess tests verifying JSON + exit codes.'
+delivered_by = "codex"
+verified = true
+verified_by = "claude"
+verification_ref = "herdr-rev-t35"
 created_at = "2026-12-29"
+started_at = "2026-12-29"
 scored_at = "2026-12-29"
+done_at = "2026-12-29"
+shipped_in = "b10b3088c03ae7316a1454349f00aaad9b9ba6c3"
 
 [[task]]
 id = 36
 phase = 2
 bundle = "output_fields"
 milestone = "v1_0"
-status = "pending"
+status = "done"
 title = "Make JSON encoding total and settle v1 value semantics"
 scores = { d = 4, b = 9, u = 8 }
 markers = ["bug"]
@@ -740,14 +756,22 @@ Blast radius: persisted JSON value representation across all v1 consumers; must 
 
 Before starting, inspect `.agents/skills/`, `.claude/skills/`, and global skills, load and apply all matching skills (`code-style`, `elixir-idioms`, `testing`, `ex-unit-json`), and report which skills were applied.
 """
+implemented = 'Switched Formatter and CompactOutput to built-in JSON module (nil -> null), made JSONEncoder total across struct tags, hostile Inspect throw/exit, non-string map keys, improper lists (incl. stackframe args/location), and invalid UTF-8; nullified :ex_unit_no_meaningful_value sentinels while preserving nil assertion operands as "nil", filtered Elixir 1.20 :test_group, normalized module_failures[].file with path-boundary-safe Path.relative_to_cwd, switched ErrorGroups.truncate_pattern/1 to String.length/1, deduplicated CompactOutput summary branch, tightened 500-char test assertion, and documented v1 value fixes in CHANGELOG.md.'
+delivered_by = "claude"
+verified = true
+verified_by = "codex"
+verification_ref = "herdr-rev-t36"
 created_at = "2026-12-29"
+started_at = "2026-12-29"
 scored_at = "2026-12-29"
+done_at = "2026-12-29"
+shipped_in = "b55cfb27963616c86f6219ebb1421c47d20e5885"
 
 [[task]]
 id = 37
 phase = 2
 bundle = "future"
-status = "pending"
+status = "done"
 title = "Harden BEAM message tracing isolation and resource lifecycle"
 scores = { d = 5, b = 7, u = 6 }
 markers = ["bug"]
@@ -767,5 +791,13 @@ Note: kept intentionally outside the `v1_0` milestone because tracing is an opt-
 
 Before starting, inspect `.agents/skills/`, `.claude/skills/`, and global skills, load and apply all matching skills (`code-style`, `elixir-idioms`, `testing`, `ex-unit-json`), and report which skills were applied.
 """
+implemented = "Keyed ExUnitJSON.Trace per-execution via self() + context matching against test.parameters (removing private __ex_unit__(:config) lookup and fixing duplicate setup + parameterized/concurrent collisions), scoped mailbox snapshots strictly to the test process tree while preserving backlog queue_len above copy budget, switched to fixed OTP 27+ trace session name, bounded Trace.Store retention to 1024 entries, and added real runner tests for parameterized timeout/overflow, duplicate setup, scoping, and ring size."
+delivered_by = "codex"
+verified = true
+verified_by = "claude"
+verification_ref = "herdr-rev-t37"
 created_at = "2026-12-29"
+started_at = "2026-12-29"
 scored_at = "2026-12-29"
+done_at = "2026-12-29"
+shipped_in = "a2c7780d7d404104d7469cd6009a88b5372efec3"
